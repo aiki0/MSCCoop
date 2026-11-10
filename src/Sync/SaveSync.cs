@@ -60,7 +60,7 @@ namespace MSCCoop.Sync
             {
                 string name = r.Str();
                 int len = (int)r.U32();
-                if (Array.IndexOf(Files, name) < 0) throw new InvalidDataException("unexpected save file " + name);
+                if (Array.IndexOf(Files, name) < 0) throw new Exception("unexpected save file " + name);
                 incoming[name] = r.Bytes(len);
             }
 

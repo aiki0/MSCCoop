@@ -215,7 +215,7 @@ namespace MSCCoop.Sync
             RemotePlayer p;
             if (!Remote.TryGetValue(id, out p))
             {
-                string name = Steamworks.SteamFriends.GetFriendPersonaName(new Steamworks.CSteamID(id));
+                string name = s.NameOf(id);
                 p = new RemotePlayer(id, name);
                 Remote[id] = p;
                 Log.Info("Avatar created for " + name);

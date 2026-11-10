@@ -17,6 +17,9 @@ namespace MSCCoop
         public Session Net;
         public ObjectSync Objs;
         public Players Players;
+        public FsmSync Fsms;
+        public WorldVarSync Vars;
+        public Dev.DevTest Test;
         public string SettingsDir;
         public ClientPhase Phase;
 
@@ -45,6 +48,9 @@ namespace MSCCoop
             Net = new Session();
             Objs = new ObjectSync(Net);
             Players = new Players(Net);
+            Fsms = new FsmSync(Net, Objs);
+            Vars = new WorldVarSync(Net);
+            FsmSync.Install();
 
             Net.CanAcceptJoinRequest = lobby => Application.loadedLevelName == "MainMenu";
             Net.OnJoinedLobby = SendHello;
@@ -63,6 +69,12 @@ namespace MSCCoop
             SaveSync.RestoreIfPending();
         }
 
+        /// <summary>Called by the mod right after SettingsDir is known (Awake runs before that).</summary>
+        public void AfterSetup()
+        {
+            Test = Dev.DevTest.TryCreate(this);
+        }
+
         // ============================================================ level flow
 
         void OnLevelWasLoaded(int level)
@@ -75,6 +87,7 @@ namespace MSCCoop
             lastHeld = lastVehicle = null;
             Objs.Reset();
             Players.Clear();
+            Fsms.Reset();
             if (Net.Active) Net.End("Palattiin päävalikkoon.");
             SaveSync.RestoreIfPending();
             if (Net.PendingLobby.IsValid()) Net.RequestJoin(Net.PendingLobby);
@@ -95,6 +108,8 @@ namespace MSCCoop
             Players.Local.ResetVehicleCache();
             Players.Local.Find();
             Objs.OnWorldLoaded();
+            Fsms.Reset();
+            Vars.OnWorldLoaded();
             if (Net.IsClient)
             {
                 Phase = ClientPhase.Syncing;
@@ -119,6 +134,8 @@ namespace MSCCoop
                     vehicle = Players.Local.CurrentVehicle(Objs);
                 });
                 bool synced = Net.IsHost || (Net.IsClient && Phase == ClientPhase.Playing);
+                Fsms.Ready = synced;
+                if (synced) Guard("vars", Vars.Update);
                 if (synced)
                 {
                     Guard("objects", () =>
@@ -131,6 +148,7 @@ namespace MSCCoop
                 Guard("players", () => Players.Update(Objs, vehicle));
             }
 
+            if (Test != null) Guard("devtest", Test.Update);
             Guard("uploads", PumpUploads);
             Guard("flush", () => { if (Net.Active) Net.FlushBatches(); });
 
@@ -258,6 +276,7 @@ namespace MSCCoop
                 case Msg.Ready:
                     if (!from.Welcomed || !InGame) return;
                     Objs.SendInitialSync(from);
+                    Vars.SendFull(from);
                     from.Ready = true;
                     var info = Net.Begin(Msg.PeerInfo);
                     info.U64(from.Id.m_SteamID); info.Str(from.Name); info.Bool(true);
@@ -270,6 +289,8 @@ namespace MSCCoop
                 case Msg.RestState: if (from.Ready) Objs.OnRestState(from, r); break;
                 case Msg.ResyncReq: if (from.Ready) Objs.OnResyncReq(from, r); break;
                 case Msg.PlayerState: if (from.Ready) Players.OnPlayerState(from, r); break;
+                case Msg.FsmEvent: if (from.Ready) Fsms.OnFsmEvent(from, r); break;
+                case Msg.Dev: if (Test != null) Test.OnDev(r.Str()); break;
             }
         }
 
@@ -322,6 +343,9 @@ namespace MSCCoop
                 case Msg.RestState: Objs.OnRestState(from, r); break;
                 case Msg.Digest: if (Phase == ClientPhase.Playing) Objs.OnDigest(r); break;
                 case Msg.PlayerState: if (InGame) Players.OnPlayerState(from, r); break;
+                case Msg.FsmEvent: if (Phase == ClientPhase.Playing) Fsms.OnFsmEvent(from, r); break;
+                case Msg.WorldVars: if (InGame) Vars.OnWorldVars(r); break;
+                case Msg.Dev: if (Test != null) Test.OnDev(r.Str()); break;
                 case Msg.PeerInfo:
                 {
                     ulong id = r.U64(); string name = r.Str(); bool joined = r.Bool();

@@ -1,5 +1,7 @@
 using System;
 using System.Collections.Generic;
+using System.Net;
+using System.Net.Sockets;
 using Steamworks;
 using UnityEngine;
 
@@ -61,6 +63,62 @@ namespace MSCCoop.Net
         /// <summary>Client: true while we are loading/syncing and the host cannot hear from us.</summary>
         public Func<bool> SuppressHostTimeout;
         float nextPing;
+
+        // ---- developer loopback transport (two game copies on one PC, one Steam account)
+        public bool Loopback { get; private set; }
+        public const int LoopbackPort = 27555;
+        static readonly CSteamID LoopbackHostId = new CSteamID(1);
+        Socket udp;
+        readonly Dictionary<ulong, EndPoint> endpoints = new Dictionary<ulong, EndPoint>();
+        byte[] udpSend = new byte[70 * 1024];
+
+        public string NameOf(ulong id)
+        {
+            Peer p;
+            if (Peers.TryGetValue(id, out p) && !string.IsNullOrEmpty(p.Name) && p.Name != "?") return p.Name;
+            if (Loopback) return "Pelaaja-" + (id % 10000);
+            return SteamFriends.GetFriendPersonaName(new CSteamID(id));
+        }
+
+        Socket OpenUdp(int port)
+        {
+            var sock = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, ProtocolType.Udp);
+            sock.ReceiveBufferSize = 8 * 1024 * 1024;
+            sock.SendBufferSize = 8 * 1024 * 1024;
+            sock.Bind(new IPEndPoint(IPAddress.Loopback, port));
+            sock.Blocking = false;
+            return sock;
+        }
+
+        public void HostLoopback()
+        {
+            if (Active) return;
+            Loopback = true;
+            LocalId = LoopbackHostId.m_SteamID;
+            LocalName = "Host";
+            udp = OpenUdp(LoopbackPort);
+            HostId = LoopbackHostId;
+            Role = Role.Host;
+            Status = "Isännöit (loopback " + LoopbackPort + ")";
+            Log.Info(Status);
+        }
+
+        public void JoinLoopback()
+        {
+            if (Active) return;
+            Loopback = true;
+            LocalId = 1000 + (ulong)UnityEngine.Random.Range(1, 900000);
+            LocalName = "Pelaaja-" + (LocalId % 10000);
+            udp = OpenUdp(0);
+            HostId = LoopbackHostId;
+            endpoints[HostId.m_SteamID] = new IPEndPoint(IPAddress.Loopback, LoopbackPort);
+            Role = Role.Client;
+            var host = AddPeer(HostId);
+            host.Name = "Host";
+            Status = "Yhdistetään loopback-hostiin...";
+            Log.Info("Joining loopback host as " + LocalName);
+            if (OnJoinedLobby != null) OnJoinedLobby();
+        }
 
         public bool Init()
         {
@@ -203,6 +261,7 @@ namespace MSCCoop.Net
 
         bool IsLobbyMember(ulong id)
         {
+            if (Loopback) return true;
             int n = SteamMatchmaking.GetNumLobbyMembers(LobbyId);
             for (int i = 0; i < n; i++)
                 if (SteamMatchmaking.GetLobbyMemberByIndex(LobbyId, i).m_SteamID == id) return true;
@@ -229,7 +288,8 @@ namespace MSCCoop.Net
             if (!Peers.TryGetValue(id, out p)) return;
             Log.Info("Peer " + p.Name + " dropped: " + reason);
             Peers.Remove(id);
-            SteamNetworking.CloseP2PSessionWithUser(p.Id);
+            endpoints.Remove(id);
+            if (!Loopback) SteamNetworking.CloseP2PSessionWithUser(p.Id);
             if (OnPeerLost != null) OnPeerLost(p);
         }
 
@@ -248,6 +308,18 @@ namespace MSCCoop.Net
         public bool Send(Peer to, NetWriter w, bool reliable)
         {
             if (to == null) return false;
+            if (Loopback)
+            {
+                EndPoint ep;
+                if (!endpoints.TryGetValue(to.Id.m_SteamID, out ep) || udp == null) return false;
+                int n = w.Length + 8;
+                if (udpSend.Length < n) udpSend = new byte[n];
+                ulong me = LocalId;
+                for (int i = 0; i < 8; i++) udpSend[i] = (byte)(me >> (8 * i));
+                System.Buffer.BlockCopy(w.Buffer, 0, udpSend, 8, w.Length);
+                try { udp.SendTo(udpSend, 0, n, SocketFlags.None, ep); return true; }
+                catch (SocketException) { return false; }
+            }
             return SteamNetworking.SendP2PPacket(to.Id, w.Buffer, (uint)w.Length,
                 reliable ? EP2PSend.k_EP2PSendReliable : EP2PSend.k_EP2PSendUnreliableNoDelay,
                 reliable ? Protocol.ChReliable : Protocol.ChUnreliable);
@@ -270,12 +342,15 @@ namespace MSCCoop.Net
 
         public void Update()
         {
-            if (!SteamOk) return;
-            SteamAPI.RunCallbacks();
+            if (SteamOk) SteamAPI.RunCallbacks();
             if (!Active) return;
 
-            Receive(Protocol.ChReliable);
-            Receive(Protocol.ChUnreliable);
+            if (Loopback) ReceiveUdp();
+            else
+            {
+                Receive(Protocol.ChReliable);
+                Receive(Protocol.ChUnreliable);
+            }
 
             float now = Time.realtimeSinceStartup;
             if (now >= nextPing)
@@ -316,19 +391,43 @@ namespace MSCCoop.Net
                 CSteamID from;
                 if (!SteamNetworking.ReadP2PPacket(recvBuf, size, out read, out from, channel)) break;
                 if (read < 1) continue;
+                Handle(from, recvBuf, 0, (int)read, null);
+            }
+        }
 
+        void ReceiveUdp()
+        {
+            while (Active && udp != null && udp.Available > 0)
+            {
+                EndPoint ep = new IPEndPoint(IPAddress.Any, 0);
+                int n;
+                try { n = udp.ReceiveFrom(recvBuf, ref ep); }
+                catch (SocketException) { break; }
+                if (n < 9) continue;
+                ulong id = 0;
+                for (int i = 0; i < 8; i++) id |= (ulong)recvBuf[i] << (8 * i);
+                Handle(new CSteamID(id), recvBuf, 8, n - 8, ep);
+            }
+        }
+
+        void Handle(CSteamID from, byte[] data, int offset, int length, EndPoint ep)
+        {
+            {
                 Peer peer;
                 if (!Peers.TryGetValue(from.m_SteamID, out peer))
                 {
                     // Host accepts first contact (Hello) from lobby members only.
-                    if (IsHost && IsLobbyMember(from.m_SteamID) && recvBuf[0] == (byte)Msg.Hello)
+                    if (IsHost && IsLobbyMember(from.m_SteamID) && data[offset] == (byte)Msg.Hello)
+                    {
                         peer = AddPeer(from);
+                        if (ep != null) endpoints[from.m_SteamID] = ep;
+                    }
                     else
-                        continue;
+                        return;
                 }
                 peer.LastRecv = Time.realtimeSinceStartup;
 
-                var r = new NetReader(recvBuf, (int)read);
+                var r = new NetReader(data, offset, length);
                 var type = (Msg)r.U8();
                 try
                 {
@@ -347,6 +446,7 @@ namespace MSCCoop.Net
                     {
                         if (IsClient) { End("Host lopetti session."); return; }
                         DropPeer(from.m_SteamID, "bye");
+                        return;
                     }
                     else if (OnMessage != null)
                     {
@@ -381,13 +481,24 @@ namespace MSCCoop.Net
             {
                 var w = Begin(Msg.Bye);
                 Broadcast(w, true, null, false);
-                foreach (var p in Peers.Values) SteamNetworking.CloseP2PSessionWithUser(p.Id);
-                if (LobbyId.IsValid()) SteamMatchmaking.LeaveLobby(LobbyId);
-                SteamFriends.ClearRichPresence();
+                if (Loopback)
+                {
+                    if (udp != null) udp.Close();
+                    udp = null;
+                    endpoints.Clear();
+                }
+                else
+                {
+                    foreach (var p in Peers.Values) SteamNetworking.CloseP2PSessionWithUser(p.Id);
+                    if (LobbyId.IsValid()) SteamMatchmaking.LeaveLobby(LobbyId);
+                    SteamFriends.ClearRichPresence();
+                }
             }
             catch (Exception e) { Log.Warn("End cleanup: " + e.Message); }
             Peers.Clear();
             Role = Role.None;
+            Loopback = false;
+            if (SteamOk) { LocalId = SteamUser.GetSteamID().m_SteamID; LocalName = SteamFriends.GetPersonaName(); }
             LobbyId = CSteamID.Nil;
             HostId = CSteamID.Nil;
             Status = reason;

@@ -70,6 +70,7 @@ namespace MSCCoop.Net
         readonly int end;
 
         public NetReader(byte[] data, int length) { buf = data; end = length; }
+        public NetReader(byte[] data, int offset, int length) { buf = data; pos = offset; end = offset + length; }
 
         public int Remaining { get { return end - pos; } }
 

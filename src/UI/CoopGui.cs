@@ -44,6 +44,9 @@ namespace MSCCoop
                 GUILayout.Label("Objekteja: " + o.ById.Count + "   sitomatta: " + o.Unresolved);
                 GUILayout.Label("Korjauksia: " + o.Corrections + "   resync-pyyntöjä: " + o.ResyncRequests +
                                 "   hylättyjä paketteja: " + o.RejectedPackets);
+                var f = rt.Fsms;
+                GUILayout.Label("FSM: lähetetty " + f.Sent + "  toistettu " + f.Applied + "  korjattu " + f.Fallbacks +
+                                "  puuttuu " + f.Missing + "  rajoitettu " + f.Dropped);
 
                 if (GUILayout.Button("Lopeta sessio")) net.End("Lopetit session.");
             }

@@ -3,7 +3,7 @@ namespace MSCCoop.Net
     static class Protocol
     {
         /// <summary>Bump whenever wire format changes. Peers with different values refuse each other.</summary>
-        public const ushort Version = 1;
+        public const ushort Version = 2;
         public const int MaxPlayers = 4;
         public const int ChReliable = 0;
         public const int ChUnreliable = 1;
@@ -48,5 +48,12 @@ namespace MSCCoop.Net
 
         // players
         PlayerState = 50,   // unreliable
+
+        // game logic
+        WorldVars = 60,     // h->c  changed globals + clock/weather FSM vars
+        FsmEvent = 70,      // any   player-caused PlayMaker transition (relayed by host)
+
+        // developer test harness
+        Dev = 90,           // any   tab-separated test command
     }
 }

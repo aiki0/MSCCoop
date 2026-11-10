@@ -622,6 +622,35 @@ namespace MSCCoop.Sync
             }
         }
 
+        /// <summary>
+        /// Self-test: pretend to be a client and resolve every registered object from what the host
+        /// would send. Returns counts of correct, wrong and unresolved bindings.
+        /// </summary>
+        public void SelfTestBinding(out int ok, out int wrong, out int unresolved, List<string> wrongPaths)
+        {
+            ok = wrong = unresolved = 0;
+            var probe = new ObjectSync(s);
+            foreach (var o in ById.Values)
+            {
+                if (!o.Alive) continue;
+                var b = new BindInfo
+                {
+                    Id = o.Id, Kind = o.Kind, Owner = Me, Path = PathOf(o.Tr), Name = o.Go.name,
+                    Pos = o.Tr.position, Rot = o.Tr.rotation
+                };
+                if (!probe.TryResolve(b)) probe.pendingBinds.Add(b);
+            }
+            probe.ResolvePass(true);
+            foreach (var o in ById.Values)
+            {
+                if (!o.Alive) continue;
+                NetObj p;
+                if (!probe.ById.TryGetValue(o.Id, out p)) unresolved++;
+                else if (p.Go == o.Go) ok++;
+                else { wrong++; if (wrongPaths.Count < 20) wrongPaths.Add(PathOf(o.Tr) + " -> " + PathOf(p.Tr)); }
+            }
+        }
+
         /// <summary>Client: all binds received - match leftovers that moved since the save.</summary>
         public void OnInitialSyncDone()
         {

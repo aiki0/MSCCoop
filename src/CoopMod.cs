@@ -30,6 +30,7 @@ namespace MSCCoop
             var go = new GameObject("MSCCoop");
             var rt = go.AddComponent<CoopRuntime>();
             rt.SettingsDir = dir;
+            rt.AfterSetup();
             Log.Info("MSCCoop " + CoopRuntime.ModVersion + " started");
         }
 
