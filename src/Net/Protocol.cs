@@ -1,0 +1,52 @@
+namespace MSCCoop.Net
+{
+    static class Protocol
+    {
+        /// <summary>Bump whenever wire format changes. Peers with different values refuse each other.</summary>
+        public const ushort Version = 1;
+        public const int MaxPlayers = 4;
+        public const int ChReliable = 0;
+        public const int ChUnreliable = 1;
+        /// <summary>Safe payload for unreliable Steam P2P packets (MTU ~1200).</summary>
+        public const int MaxUnreliable = 1100;
+        public const int SaveChunkSize = 32 * 1024;
+        public const string LobbyKey = "msccoop";
+    }
+
+    enum Msg : byte
+    {
+        // session
+        Hello = 1,          // c->h  protocol, modVersion, name
+        Welcome = 2,        // h->c  hostName
+        Reject = 3,         // h->c  reason
+        Bye = 4,            // any
+        Ping = 5,           // any   time
+        Pong = 6,           // any   echoed time
+        PeerInfo = 7,       // h->c  steamId, name, joined(bool)
+
+        // save transfer
+        SaveBegin = 10,     // h->c  total, crc
+        SaveChunk = 11,     // h->c  offset, len, bytes
+        SaveEnd = 12,       // h->c
+        Ready = 13,         // c->h  world loaded & scanned
+
+        // object registry
+        Bind = 20,          // h->c  count, entries
+        Unbind = 21,        // h->c  id
+        InitialSyncDone = 22, // h->c
+
+        // ownership
+        OwnReq = 30,        // c->h  id, epoch, lock
+        OwnSet = 31,        // h->*  id, owner, epoch, lock
+        Release = 32,       // c->h  id, epoch
+
+        // state
+        ObjStates = 40,     // unreliable batch
+        RestState = 41,     // reliable final pose
+        Digest = 42,        // h->c  bucket hashes
+        ResyncReq = 43,     // c->h  bucket
+
+        // players
+        PlayerState = 50,   // unreliable
+    }
+}

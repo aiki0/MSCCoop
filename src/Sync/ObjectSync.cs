@@ -1,0 +1,729 @@
+using System.Collections.Generic;
+using MSCCoop.Net;
+using UnityEngine;
+
+namespace MSCCoop.Sync
+{
+    /// <summary>
+    /// Registry + ownership + state streaming + desync reconciliation for physics objects.
+    ///
+    /// Desync strategy (in order of defence):
+    ///  1. Identical start: client loads the host's save (SaveSync).
+    ///  2. Host-assigned ids, bound on the client by hierarchy path, then name+nearest position.
+    ///     Ids never depend on registration order on the client (MSCMP's main id-desync bug).
+    ///  3. Single writer: one owner per object, host arbitrates claims, epochs reject stale packets.
+    ///  4. Reliable final rest pose whenever an object stops moving.
+    ///  5. Periodic bucketed digests of all resting objects; mismatching buckets get resent.
+    /// </summary>
+    sealed class ObjectSync
+    {
+        public const int Buckets = 32;
+
+        readonly Session s;
+        public readonly Dictionary<uint, NetObj> ById = new Dictionary<uint, NetObj>();
+        readonly Dictionary<int, NetObj> byInstance = new Dictionary<int, NetObj>();
+        uint nextId = 1;
+
+        public bool WorldReady;
+        public int Corrections;       // objects moved by resync (client)
+        public int ResyncRequests;
+        public int RejectedPackets;
+
+        // client binding
+        struct BindInfo
+        {
+            public uint Id; public ObjKind Kind; public ulong Owner; public ushort Epoch; public bool Locked;
+            public string Path; public string Name; public Vector3 Pos; public Quaternion Rot; public bool Moving;
+        }
+        readonly List<BindInfo> pendingBinds = new List<BindInfo>();
+        public int Unresolved { get { return pendingBinds.Count; } }
+
+        readonly int[] mismatchStreak = new int[Buckets];
+        readonly float[] lastResyncReq = new float[Buckets];
+        float nextScan, nextDigest;
+        readonly List<NetObj> tmp = new List<NetObj>();
+
+        public ObjectSync(Session session) { s = session; }
+
+        ulong Me { get { return s.LocalId; } }
+        static float Now { get { return Time.realtimeSinceStartup; } }
+
+        public NetObj Find(GameObject go)
+        {
+            if (go == null) return null;
+            NetObj o;
+            return byInstance.TryGetValue(go.GetInstanceID(), out o) ? o : null;
+        }
+
+        public void Reset()
+        {
+            foreach (var o in ById.Values) if (o.Alive && o.RemoteActive) o.LeaveRemote();
+            ById.Clear(); byInstance.Clear(); pendingBinds.Clear();
+            nextId = 1; WorldReady = false;
+            Corrections = ResyncRequests = RejectedPackets = 0;
+        }
+
+        // ================================================================ discovery
+
+        static void Collect(List<KeyValuePair<GameObject, ObjKind>> list)
+        {
+            list.Clear();
+            foreach (var rb in Object.FindObjectsOfType<Rigidbody>())
+            {
+                var go = rb.gameObject;
+                if (go.GetComponent("CarDynamics") != null) list.Add(new KeyValuePair<GameObject, ObjKind>(go, ObjKind.Vehicle));
+                else if (go.CompareTag("PART") || go.CompareTag("ITEM")) list.Add(new KeyValuePair<GameObject, ObjKind>(go, ObjKind.Item));
+            }
+        }
+
+        public static string PathOf(Transform t)
+        {
+            var parts = new List<string>();
+            while (t != null)
+            {
+                var p = t.parent;
+                string n = t.name;
+                if (p != null)
+                {
+                    int idx = 0;
+                    for (int i = 0; i < p.childCount; i++)
+                    {
+                        var c = p.GetChild(i);
+                        if (c == t) break;
+                        if (c.name == n) idx++;
+                    }
+                    n += "#" + idx;
+                }
+                parts.Add(n);
+                t = p;
+            }
+            parts.Reverse();
+            return string.Join("/", parts.ToArray());
+        }
+
+        NetObj Register(uint id, GameObject go, ObjKind kind)
+        {
+            var o = new NetObj { Id = id, Go = go, Tr = go.transform, Kind = kind, Owner = s.IsClient ? s.HostId.m_SteamID : Me };
+            ById[id] = o;
+            byInstance[go.GetInstanceID()] = o;
+            return o;
+        }
+
+        readonly List<KeyValuePair<GameObject, ObjKind>> scanList = new List<KeyValuePair<GameObject, ObjKind>>();
+
+        /// <summary>Host: register every new candidate, forget destroyed ones, tell clients.</summary>
+        void HostScan(bool announce)
+        {
+            Collect(scanList);
+            var fresh = new List<NetObj>();
+            foreach (var kv in scanList)
+            {
+                if (byInstance.ContainsKey(kv.Key.GetInstanceID())) continue;
+                fresh.Add(Register(nextId++, kv.Key, kv.Value));
+            }
+
+            tmp.Clear();
+            foreach (var o in ById.Values) if (!o.Alive) tmp.Add(o);
+            foreach (var o in tmp)
+            {
+                ById.Remove(o.Id);
+                RemoveInstance(o);
+                if (announce)
+                {
+                    var w = s.Begin(Msg.Unbind); w.U32(o.Id);
+                    s.Broadcast(w, true);
+                }
+            }
+
+            if (fresh.Count > 0)
+            {
+                Log.Dbg("Host registered " + fresh.Count + " objects (total " + ById.Count + ")");
+                if (announce) SendBinds(fresh, null);
+            }
+        }
+
+        void RemoveInstance(NetObj o)
+        {
+            int key = -1;
+            foreach (var kv in byInstance) if (kv.Value == o) { key = kv.Key; break; }
+            if (key != -1) byInstance.Remove(key);
+        }
+
+        public void OnWorldLoaded()
+        {
+            Reset();
+            if (s.IsHost || !s.Active) HostScan(false);
+            WorldReady = true;
+            nextScan = Now + 2f;
+            Log.Info("World ready, " + ById.Count + " objects registered (role " + s.Role + ")");
+        }
+
+        /// <summary>Session ended: everything is ours again, stop following remote streams.</summary>
+        public void TakeEverythingBack()
+        {
+            foreach (var o in ById.Values)
+            {
+                o.Owner = Me; o.Locked = false; o.PendingClaim = false; o.HasRecvSeq = false;
+                if (o.Alive && o.RemoteActive) o.LeaveRemote();
+            }
+        }
+
+        // ================================================================ binds
+
+        void SendBinds(List<NetObj> list, Peer only)
+        {
+            const int perMsg = 64;
+            for (int start = 0; start < list.Count; start += perMsg)
+            {
+                int n = Mathf.Min(perMsg, list.Count - start);
+                var w = s.Begin(Msg.Bind);
+                w.U16((ushort)n);
+                for (int i = start; i < start + n; i++)
+                {
+                    var o = list[i];
+                    w.U32(o.Id); w.U8((byte)o.Kind); w.U64(o.Owner); w.U16(o.Epoch); w.Bool(o.Locked);
+                    w.Str(o.Alive ? PathOf(o.Tr) : ""); w.Str(o.Alive ? o.Go.name : "");
+                    w.Vec3(o.Alive ? o.Tr.position : Vector3.zero);
+                    w.Quat(o.Alive ? o.Tr.rotation : Quaternion.identity);
+                    w.Bool(o.RemoteActive || o.Streaming);
+                }
+                if (only != null) s.Send(only, w, true); else s.Broadcast(w, true);
+            }
+        }
+
+        /// <summary>Host: full world handshake for a client that just finished loading.</summary>
+        public void SendInitialSync(Peer p)
+        {
+            HostScan(true);
+            var all = new List<NetObj>(ById.Values);
+            SendBinds(all, p);
+            var w = s.Begin(Msg.InitialSyncDone);
+            w.U32((uint)all.Count);
+            s.Send(p, w, true);
+            Log.Info("Initial sync sent to " + p.Name + ": " + all.Count + " objects");
+        }
+
+        public void OnBind(NetReader r)
+        {
+            int n = r.U16();
+            for (int i = 0; i < n; i++)
+            {
+                var b = new BindInfo
+                {
+                    Id = r.U32(), Kind = (ObjKind)r.U8(), Owner = r.U64(), Epoch = r.U16(), Locked = r.Bool(),
+                    Path = r.Str(), Name = r.Str(), Pos = r.Vec3(), Rot = r.Quat(), Moving = r.Bool()
+                };
+                if (!TryResolve(b)) pendingBinds.Add(b);
+            }
+        }
+
+        // candidate index for resolution (unbound local objects only)
+        readonly Dictionary<string, GameObject> candByPath = new Dictionary<string, GameObject>(); // null value = ambiguous
+        readonly Dictionary<string, List<GameObject>> candByName = new Dictionary<string, List<GameObject>>();
+        float candBuiltAt = -10;
+
+        void BuildCandidates()
+        {
+            if (Now - candBuiltAt < 1f) return;
+            candBuiltAt = Now;
+            candByPath.Clear(); candByName.Clear();
+            Collect(scanList);
+            foreach (var kv in scanList)
+            {
+                var go = kv.Key;
+                if (byInstance.ContainsKey(go.GetInstanceID())) continue;
+                string path = PathOf(go.transform);
+                // Root objects with equal names share a path; such a path proves nothing.
+                if (candByPath.ContainsKey(path)) candByPath[path] = null;
+                else candByPath[path] = go;
+                List<GameObject> l;
+                if (!candByName.TryGetValue(go.name, out l)) candByName[go.name] = l = new List<GameObject>();
+                l.Add(go);
+            }
+        }
+
+        /// <param name="loose">Second pass: accept the nearest same-named object at any distance
+        /// (it moved since the host's last save). Only run after all strict matches are taken.</param>
+        bool TryResolve(BindInfo b, bool loose = false)
+        {
+            NetObj existing;
+            if (ById.TryGetValue(b.Id, out existing) && existing.Alive) { ApplyBind(existing, b); return true; }
+            BuildCandidates();
+
+            GameObject go;
+            if (!candByPath.TryGetValue(b.Path, out go) || go == null || byInstance.ContainsKey(go.GetInstanceID()))
+            {
+                go = null;
+                List<GameObject> l;
+                if (candByName.TryGetValue(b.Name, out l))
+                {
+                    float best = loose ? float.MaxValue : (b.Kind == ObjKind.Vehicle ? 15f * 15f : 3f * 3f);
+                    foreach (var c in l)
+                    {
+                        if (c == null || byInstance.ContainsKey(c.GetInstanceID())) continue;
+                        float d = (c.transform.position - b.Pos).sqrMagnitude;
+                        if (d < best) { best = d; go = c; }
+                    }
+                }
+            }
+            if (go == null) return false;
+
+            var o = Register(b.Id, go, b.Kind);
+            ApplyBind(o, b);
+            return true;
+        }
+
+        void ApplyBind(NetObj o, BindInfo b)
+        {
+            o.Owner = b.Owner; o.Epoch = b.Epoch; o.Locked = b.Locked;
+            o.PendingClaim = false; o.HasRecvSeq = false;
+            if (b.Owner == Me) return;
+            if (b.Moving || b.Locked)
+            {
+                o.EnterRemote();
+                o.Buf.Add(new Snapshot { Time = Now, Pos = b.Pos, Rot = b.Rot });
+            }
+            else o.Snap(b.Pos, b.Rot);
+        }
+
+        public void OnUnbind(NetReader r, NetObj held)
+        {
+            uint id = r.U32();
+            NetObj o;
+            if (!ById.TryGetValue(id, out o)) { pendingBinds.RemoveAll(b => b.Id == id); return; }
+            ById.Remove(id);
+            RemoveInstance(o);
+            if (o.Alive && o.Kind == ObjKind.Item && o != held)
+            {
+                Log.Dbg("Destroying " + o.Go.name + " (destroyed on host)");
+                Object.Destroy(o.Go);
+            }
+        }
+
+        // ================================================================ ownership
+
+        public void Claim(NetObj o, bool lockIt)
+        {
+            if (o == null || !o.Alive) return;
+            if (o.Owner == Me && o.Locked == lockIt && !o.PendingClaim) return;
+            if (s.IsHost) { o.ClaimSentAt = Now; HostGrant(o, Me, lockIt, null); return; }
+            if (o.PendingClaim && o.PendingLock == lockIt && Now - o.ClaimSentAt < 1.5f) return;
+
+            o.PendingClaim = true; o.PendingLock = lockIt; o.ClaimSentAt = Now;
+            if (o.RemoteActive && lockIt) o.LeaveRemote(); // optimistic: start simulating in hand right away
+            var w = s.Begin(Msg.OwnReq);
+            w.U32(o.Id); w.U16(o.Epoch); w.Bool(lockIt);
+            s.SendToHost(w, true);
+        }
+
+        public void ReleaseLock(NetObj o)
+        {
+            if (o == null || o.Owner != Me || !o.Locked) return;
+            if (s.IsHost)
+            {
+                o.Locked = false;
+                BroadcastOwn(o, null);
+                return;
+            }
+            o.Locked = false;
+            var w = s.Begin(Msg.Release);
+            w.U32(o.Id); w.U16(o.Epoch);
+            s.SendToHost(w, true);
+        }
+
+        bool HostGrant(NetObj o, ulong who, bool lockIt, Peer requester)
+        {
+            if (o.Owner != who)
+            {
+                bool ownerConnected = o.Owner == Me || s.Peers.ContainsKey(o.Owner);
+                bool busy = ownerConnected && (o.Locked || (!lockIt && Now - o.LastOwnerActivity < 0.5f));
+                if (busy)
+                {
+                    if (requester != null)
+                    {
+                        SendOwn(o, requester);
+                        if (!o.RemoteActive && !o.Streaming && o.Alive) SendRest(o, requester);
+                    }
+                    return false;
+                }
+            }
+            o.Owner = who; o.Locked = lockIt; o.Epoch++;
+            o.HasRecvSeq = false;
+            o.LastOwnerActivity = Now; // grace period: no ping-pong re-claims right after a grant
+            if (who == Me) { o.PendingClaim = false; if (o.RemoteActive) o.LeaveRemote(); }
+            else o.EnterRemote();
+            BroadcastOwn(o, null);
+            return true;
+        }
+
+        void WriteOwn(NetWriter w, NetObj o) { w.U32(o.Id); w.U64(o.Owner); w.U16(o.Epoch); w.Bool(o.Locked); }
+
+        void BroadcastOwn(NetObj o, Peer except)
+        {
+            var w = s.Begin(Msg.OwnSet); WriteOwn(w, o);
+            s.Broadcast(w, true, except);
+        }
+
+        void SendOwn(NetObj o, Peer p)
+        {
+            var w = s.Begin(Msg.OwnSet); WriteOwn(w, o);
+            s.Send(p, w, true);
+        }
+
+        public void OnOwnReq(Peer from, NetReader r)
+        {
+            uint id = r.U32(); r.U16(); bool lockIt = r.Bool();
+            NetObj o;
+            if (!ById.TryGetValue(id, out o) || !o.Alive) return;
+            HostGrant(o, from.Id.m_SteamID, lockIt, from);
+        }
+
+        public void OnRelease(Peer from, NetReader r)
+        {
+            uint id = r.U32(); ushort epoch = r.U16();
+            NetObj o;
+            if (!ById.TryGetValue(id, out o)) return;
+            if (o.Owner != from.Id.m_SteamID || o.Epoch != epoch) return;
+            o.Locked = false;
+            if (o.RemoteActive && !o.Streaming && o.Buf.Count == 0) o.LeaveRemote();
+            BroadcastOwn(o, null);
+        }
+
+        public void OnOwnSet(NetReader r)
+        {
+            uint id = r.U32(); ulong owner = r.U64(); ushort epoch = r.U16(); bool lockIt = r.Bool();
+            NetObj o;
+            if (!ById.TryGetValue(id, out o) || !o.Alive)
+            {
+                for (int i = 0; i < pendingBinds.Count; i++)
+                {
+                    if (pendingBinds[i].Id != id) continue;
+                    var b = pendingBinds[i];
+                    b.Owner = owner; b.Epoch = epoch; b.Locked = lockIt;
+                    pendingBinds[i] = b;
+                }
+                return;
+            }
+            bool changed = o.Epoch != epoch;
+            o.Owner = owner; o.Epoch = epoch; o.Locked = lockIt; o.PendingClaim = false;
+            if (changed) { o.HasRecvSeq = false; o.LastOwnerActivity = Now; }
+            if (owner == Me) { if (o.RemoteActive) o.LeaveRemote(); }
+            else if (lockIt || changed) o.EnterRemote(); // new simulator elsewhere: stop simulating our copy
+        }
+
+        /// <summary>Host: a peer left - take back everything it owned.</summary>
+        public void ReclaimFrom(ulong peer)
+        {
+            foreach (var o in ById.Values)
+            {
+                if (o.Owner != peer) continue;
+                o.Owner = Me; o.Locked = false; o.Epoch++; o.HasRecvSeq = false;
+                if (o.RemoteActive) o.LeaveRemote();
+                BroadcastOwn(o, null);
+            }
+        }
+
+        // ================================================================ states
+
+        const int StateSize = 4 + 2 + 2 + 12 + 16 + 12;
+
+        void AddStateToBatch(Peer p, NetObj o, Vector3 pos, Quaternion rot, Vector3 vel, ushort seq)
+        {
+            var w = p.UnreliableBatch;
+            if (p.BatchCount > 0 && w.Length + StateSize > Protocol.MaxUnreliable)
+            {
+                s.Send(p, w, false);
+                w.Reset(); p.BatchCount = 0;
+            }
+            if (p.BatchCount == 0) { w.U8((byte)Msg.ObjStates); }
+            w.U32(o.Id); w.U16(o.Epoch); w.U16(seq); w.Vec3(pos); w.Quat(rot); w.Vec3(vel);
+            p.BatchCount++;
+        }
+
+        void QueueState(NetObj o, Peer except)
+        {
+            var r = o.Rb;
+            Vector3 vel = r != null ? r.velocity : Vector3.zero;
+            foreach (var p in s.Peers.Values)
+            {
+                if (p == except || (s.IsHost && !p.Ready)) continue;
+                AddStateToBatch(p, o, o.Tr.position, o.Tr.rotation, vel, o.Seq);
+            }
+        }
+
+        void SendRest(NetObj o, Peer only, Peer except = null)
+        {
+            var w = s.Begin(Msg.RestState);
+            w.U32(o.Id); w.U16(o.Epoch); w.U16(o.Seq); w.Vec3(o.Tr.position); w.Quat(o.Tr.rotation);
+            if (only != null) s.Send(only, w, true);
+            else s.Broadcast(w, true, except);
+        }
+
+        static bool SeqNewer(ushort a, ushort b) { return (short)(a - b) > 0; }
+
+        bool AcceptFrom(NetObj o, Peer from, ushort epoch)
+        {
+            if (o.Epoch != epoch || o.Owner == Me || o.PendingClaim) return false;
+            // host: only the current owner may write; client: everything arrives via host
+            if (s.IsHost && o.Owner != from.Id.m_SteamID) return false;
+            return true;
+        }
+
+        public void OnObjStates(Peer from, NetReader r)
+        {
+            while (r.Remaining >= StateSize)
+            {
+                uint id = r.U32(); ushort epoch = r.U16(); ushort seq = r.U16();
+                Vector3 pos = r.Vec3(); Quaternion rot = r.Quat(); Vector3 vel = r.Vec3();
+                NetObj o;
+                if (!ById.TryGetValue(id, out o) || !o.Alive) continue;
+                if (!AcceptFrom(o, from, epoch)) { RejectedPackets++; continue; }
+                if (o.HasRecvSeq && !SeqNewer(seq, o.LastRecvSeq)) continue;
+                o.LastRecvSeq = seq; o.HasRecvSeq = true;
+                o.LastOwnerActivity = Now;
+                o.EnterRemote();
+                o.Buf.Add(new Snapshot { Time = Now, Pos = pos, Rot = rot, Vel = vel });
+                if (s.IsHost)
+                    foreach (var p in s.Peers.Values)
+                        if (p != from && p.Ready) AddStateToBatch(p, o, pos, rot, vel, seq);
+            }
+        }
+
+        public void OnRestState(Peer from, NetReader r)
+        {
+            uint id = r.U32(); ushort epoch = r.U16(); ushort seq = r.U16();
+            Vector3 pos = r.Vec3(); Quaternion rot = r.Quat();
+            NetObj o;
+            if (!ById.TryGetValue(id, out o) || !o.Alive) return;
+            if (!AcceptFrom(o, from, epoch)) { RejectedPackets++; return; }
+            if (o.HasRecvSeq && SeqNewer(o.LastRecvSeq, seq)) return;
+            o.LastRecvSeq = seq; o.HasRecvSeq = true;
+            if (!s.IsHost && (o.Tr.position - pos).sqrMagnitude > 0.01f && !o.RemoteActive) Corrections++;
+            o.Snap(pos, rot);
+            if (s.IsHost)
+            {
+                o.Seq = seq;
+                var w = s.Begin(Msg.RestState);
+                w.U32(o.Id); w.U16(o.Epoch); w.U16(seq); w.Vec3(pos); w.Quat(rot);
+                s.Broadcast(w, true, from);
+            }
+        }
+
+        // ================================================================ per-frame
+
+        public void Update(NetObj held, NetObj vehicle)
+        {
+            if (!WorldReady || !s.Active) return;
+            float now = Now;
+
+            if (now >= nextScan)
+            {
+                nextScan = now + 2f;
+                if (s.IsHost) HostScan(true);
+                else if (pendingBinds.Count > 0) RetryPending();
+            }
+
+            // What we hold / drive must be ours and locked. Retry after refusals or lost replies.
+            EnsureLocked(held, now);
+            EnsureLocked(vehicle, now);
+
+            foreach (var o in ById.Values)
+            {
+                if (!o.Alive) continue;
+
+                if (o.Owner == Me && !o.PendingClaim)
+                {
+                    // grant arrived after we already let go -> drop the stale lock
+                    if (o.Locked && o != held && o != vehicle) ReleaseLock(o);
+                    StreamOwned(o, now);
+                    continue;
+                }
+
+                if (o.RemoteActive)
+                {
+                    o.ApplyInterpolated(now);
+                    // owner went quiet without a rest state (e.g. disconnect) - give it back to physics awake
+                    float lastHeard = o.Buf.Count > 0 ? o.Buf.LastTime : o.RemoteSince;
+                    if (!o.Locked && now - lastHeard > 3f) o.LeaveRemote(false);
+                    continue;
+                }
+
+                // Free object that our local physics started moving (we pushed / drove into it):
+                // ask to become its simulator instead of letting two simulations diverge.
+                if (!o.PendingClaim && !o.Locked && o != held && o != vehicle && o.IsMovingLocally())
+                {
+                    var rb = o.Rb;
+                    if (rb.velocity.sqrMagnitude > 0.25f) Claim(o, false);
+                }
+                else if (o.PendingClaim && now - o.ClaimSentAt > 3f)
+                {
+                    o.PendingClaim = false; // host never answered; reconcile will fix the pose
+                }
+            }
+
+            if (s.IsHost && now >= nextDigest)
+            {
+                nextDigest = now + 2f;
+                SendDigest();
+            }
+        }
+
+        void EnsureLocked(NetObj o, float now)
+        {
+            if (o == null || !o.Alive) return;
+            if (o.Owner == Me && o.Locked) return;
+            if (o.PendingClaim || now - o.ClaimSentAt < 1f) return;
+            Claim(o, true);
+        }
+
+        void StreamOwned(NetObj o, float now)
+        {
+            bool moving = o.IsMovingLocally();
+            bool active = moving || o.Locked;
+            if (active)
+            {
+                o.Streaming = true;
+                if (moving) o.StillSince = now;
+                if (now >= o.NextSend)
+                {
+                    bool changed = (o.Tr.position - o.LastSentPos).sqrMagnitude > 1e-6f ||
+                                   Quaternion.Angle(o.Tr.rotation, o.LastSentRot) > 0.1f;
+                    float interval = changed ? 0.05f : 0.5f;
+                    o.Seq++;
+                    QueueState(o, null);
+                    o.LastSentPos = o.Tr.position; o.LastSentRot = o.Tr.rotation;
+                    o.NextSend = now + interval;
+                    if (s.IsHost && moving) o.LastOwnerActivity = now;
+                }
+            }
+            else if (o.Streaming && now - o.StillSince > 0.5f)
+            {
+                o.Streaming = false;
+                o.Seq++;
+                SendRest(o, null);
+            }
+        }
+
+        void RetryPending()
+        {
+            ResolvePass(false);
+            if (pendingBinds.Count > 0) ResolvePass(true);
+        }
+
+        void ResolvePass(bool loose)
+        {
+            candBuiltAt = -10;
+            var copy = pendingBinds.ToArray();
+            pendingBinds.Clear();
+            foreach (var b in copy)
+            {
+                if (!TryResolve(b, loose)) pendingBinds.Add(b);
+                else candBuiltAt = -10; // a candidate was consumed
+            }
+        }
+
+        /// <summary>Client: all binds received - match leftovers that moved since the save.</summary>
+        public void OnInitialSyncDone()
+        {
+            if (pendingBinds.Count == 0) return;
+            int before = pendingBinds.Count;
+            ResolvePass(true);
+            Log.Info("Loose bind pass resolved " + (before - pendingBinds.Count) + ", still unresolved " + pendingBinds.Count);
+            foreach (var b in pendingBinds) Log.Dbg("  unresolved: " + b.Path);
+        }
+
+        // ================================================================ reconciliation
+
+        bool AtRest(NetObj o)
+        {
+            if (!o.Alive || o.RemoteActive || o.Streaming || o.Locked || o.PendingClaim) return false;
+            var r = o.Rb;
+            if (r == null || r.isKinematic) return false;
+            return !o.IsMovingLocally();
+        }
+
+        static uint Mix(uint h, int v)
+        {
+            unchecked { h ^= (uint)v; h *= 16777619u; return h; }
+        }
+
+        static uint ObjHash(NetObj o)
+        {
+            var p = o.Tr.position;
+            var q = o.Tr.rotation;
+            if (q.w < 0) { q.x = -q.x; q.y = -q.y; q.z = -q.z; q.w = -q.w; }
+            uint h = 2166136261u;
+            h = Mix(h, (int)o.Id);
+            h = Mix(h, Mathf.RoundToInt(p.x * 5f));
+            h = Mix(h, Mathf.RoundToInt(p.y * 5f));
+            h = Mix(h, Mathf.RoundToInt(p.z * 5f));
+            h = Mix(h, Mathf.RoundToInt(q.x * 10f));
+            h = Mix(h, Mathf.RoundToInt(q.y * 10f));
+            h = Mix(h, Mathf.RoundToInt(q.z * 10f));
+            return h;
+        }
+
+        void ComputeDigest(uint[] hashes, ushort[] counts)
+        {
+            for (int i = 0; i < Buckets; i++) { hashes[i] = 0; counts[i] = 0; }
+            foreach (var o in ById.Values)
+            {
+                if (!AtRest(o)) continue;
+                int b = (int)(o.Id % Buckets);
+                hashes[b] ^= ObjHash(o);
+                counts[b]++;
+            }
+        }
+
+        readonly bool[] unresolvedBucket = new bool[Buckets];
+        readonly uint[] dh = new uint[Buckets];
+        readonly ushort[] dc = new ushort[Buckets];
+
+        void SendDigest()
+        {
+            ComputeDigest(dh, dc);
+            var w = s.Begin(Msg.Digest);
+            for (int i = 0; i < Buckets; i++) { w.U32(dh[i]); w.U16(dc[i]); }
+            s.Broadcast(w, false);
+        }
+
+        public void OnDigest(NetReader r)
+        {
+            ComputeDigest(dh, dc);
+            float now = Now;
+            for (int i = 0; i < Buckets; i++) unresolvedBucket[i] = false;
+            foreach (var b in pendingBinds) unresolvedBucket[b.Id % Buckets] = true;
+            for (int i = 0; i < Buckets; i++)
+            {
+                uint h = r.U32(); ushort c = r.U16();
+                if (unresolvedBucket[i]) continue; // can never match while an object there is unbound
+                if (h == dh[i] && c == dc[i]) { mismatchStreak[i] = 0; continue; }
+                if (++mismatchStreak[i] < 2 || now - lastResyncReq[i] < 5f) continue;
+                lastResyncReq[i] = now;
+                mismatchStreak[i] = 0;
+                ResyncRequests++;
+                var w = s.Begin(Msg.ResyncReq); w.U8((byte)i);
+                s.SendToHost(w, true);
+                // we are authoritative for what we own: push it to the host
+                foreach (var o in ById.Values)
+                    if (o.Id % Buckets == i && o.Owner == Me && AtRest(o)) { o.Seq++; SendRest(o, null); }
+            }
+        }
+
+        public void OnResyncReq(Peer from, NetReader r)
+        {
+            int bucket = r.U8();
+            if (bucket >= Buckets) return;
+            int sent = 0;
+            foreach (var o in ById.Values)
+            {
+                if (o.Id % Buckets != bucket || !o.Alive || o.Owner == from.Id.m_SteamID) continue;
+                if (!AtRest(o)) continue;
+                SendOwn(o, from);
+                SendRest(o, from);
+                sent++;
+            }
+            Log.Dbg("Resync bucket " + bucket + " for " + from.Name + ": " + sent + " objects");
+        }
+    }
+}
