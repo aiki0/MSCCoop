@@ -12,7 +12,7 @@ namespace MSCCoop
     sealed class CoopRuntime : MonoBehaviour
     {
         public static CoopRuntime I;
-        public const string ModVersion = "0.5.1";
+        public const string ModVersion = "0.5.2";
 
         public Session Net;
         public ObjectSync Objs;
@@ -20,6 +20,7 @@ namespace MSCCoop
         public FsmSync Fsms;
         public WorldVarSync Vars;
         public FsmVarSync FsmVars;
+        public HoistSync Hoists;
         public VehicleSync Vehicles;
         public NpcSync Npcs;
         public Ride Ride;
@@ -56,6 +57,7 @@ namespace MSCCoop
             Fsms = new FsmSync(Net, Objs);
             Vars = new WorldVarSync(Net);
             FsmVars = new FsmVarSync(Net, Objs, Fsms);
+            Hoists = new HoistSync(Net, Objs);
             Vehicles = new VehicleSync(Net, Objs);
             Npcs = new NpcSync(Net);
             Ride = new Ride(Players.Local, Objs);
@@ -102,6 +104,7 @@ namespace MSCCoop
             Players.Clear();
             Fsms.Reset();
             FsmVars.Reset();
+            Hoists.Reset();
             Vehicles.Reset();
             Npcs.Reset();
             if (Net.Active) Net.End("Palattiin päävalikkoon.");
@@ -128,6 +131,7 @@ namespace MSCCoop
             Fsms.Reset();
             Vars.OnWorldLoaded();
             FsmVars.Reset();
+            Hoists.Reset();
             Vehicles.OnWorldLoaded();
             Npcs.Reset();
             if (Net.IsClient)
@@ -157,7 +161,9 @@ namespace MSCCoop
                 bool synced = Net.IsHost || (Net.IsClient && Phase == ClientPhase.Playing);
                 Fsms.Ready = synced;
                 if (synced) Guard("vars", Vars.Update);
+                if (synced) Guard("money", Vars.TrackMoney);
                 if (synced) Guard("fsmvars", FsmVars.Update);
+                if (synced) Guard("hoists", Hoists.Update);
                 if (synced) Guard("vehicles", Vehicles.Update);
                 if (synced) Guard("npcs", Npcs.Update);
                 if (synced)
@@ -323,6 +329,8 @@ namespace MSCCoop
                 case Msg.ResyncReq: if (from.Ready) Objs.OnResyncReq(from, r); break;
                 case Msg.PlayerState: if (from.Ready) Players.OnPlayerState(from, r); break;
                 case Msg.FsmEvent: if (from.Ready) Fsms.OnFsmEvent(from, r); break;
+                case Msg.MoneyDelta: if (from.Ready) Vars.OnMoneyDelta(from, r); break;
+                case Msg.HoistAngle: if (from.Ready) Hoists.OnHoistAngle(from, r); break;
                 case Msg.FsmVars: if (from.Ready) FsmVars.OnFsmVars(from, r); break;
                 case Msg.FsmDigest: if (from.Ready) FsmVars.OnFsmDigest(from, r); break;
                 case Msg.FsmResyncReq: if (from.Ready) FsmVars.OnFsmResyncReq(from, r); break;
@@ -382,6 +390,7 @@ namespace MSCCoop
                 case Msg.Digest: if (Phase == ClientPhase.Playing) Objs.OnDigest(r); break;
                 case Msg.PlayerState: if (InGame) Players.OnPlayerState(from, r); break;
                 case Msg.FsmEvent: if (Phase == ClientPhase.Playing) Fsms.OnFsmEvent(from, r); break;
+                case Msg.HoistAngle: if (Phase == ClientPhase.Playing) Hoists.OnHoistAngle(from, r); break;
                 case Msg.FsmVars: if (Phase == ClientPhase.Playing) FsmVars.OnFsmVars(from, r); break;
                 case Msg.FsmDigest: if (Phase == ClientPhase.Playing) FsmVars.OnFsmDigest(from, r); break;
                 case Msg.FsmResyncReq: if (Phase == ClientPhase.Playing) FsmVars.OnFsmResyncReq(from, r); break;

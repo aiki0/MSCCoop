@@ -40,6 +40,7 @@ namespace MSCCoop.Sync
             public float LastChange;                     // authority: last time a value changed
             public int Mismatch;                         // receiver: consecutive digest mismatches
             public bool PerMachine;                      // depends on the local player (distance, LOD, raycast ...)
+            public bool NoForce;                         // states build joints: values sync, states follow by themselves
         }
 
         /// <summary>
@@ -60,6 +61,19 @@ namespace MSCCoop.Sync
                         n.EndsWith("TriggerEvent") || n.EndsWith("CollisionEvent") || n.EndsWith("GetMainCamera"))
                         return true;
                 }
+            return false;
+        }
+
+        /// <summary>
+        /// FSMs whose transitions add / remove joints (motor hoist hook, engine on the hoist ...): jumping
+        /// straight into one of their states skips the transitions that built the joint, so such an FSM
+        /// is never forced into a state. Its variables are still synced and it follows them by itself.
+        /// </summary>
+        public static bool BuildsJoints(PlayMakerFSM pm)
+        {
+            foreach (var st in pm.FsmStates)
+                foreach (var n in ActionTypeNames(st))
+                    if (n.EndsWith("AddComponent") || n.EndsWith("DestroyComponent") || n.EndsWith("SetJointConnectedBody")) return true;
             return false;
         }
 
@@ -120,10 +134,11 @@ namespace MSCCoop.Sync
 
         // ------------------------------------------------------------ index
 
-        static bool Skip(PlayMakerFSM pm)
+        bool Skip(PlayMakerFSM pm)
         {
             if (pm == null || pm.gameObject == null || pm.hideFlags != HideFlags.None) return true;
             string root = pm.transform.root.name;
+            if (root == "PLAYER") return fsms.IsPerPlayer(pm.transform); // a held item is still world state
             return SkipRoots.Contains(root) || root.StartsWith("CoopPlayer");
         }
 
@@ -143,6 +158,7 @@ namespace MSCCoop.Sync
                     SeenState = pm.ActiveStateName, StateSince = Time.realtimeSinceStartup, SentState = pm.ActiveStateName
                 };
                 t.PerMachine = IsPerMachine(pm);
+                t.NoForce = BuildsJoints(pm);
                 t.LF = new float[t.F.Length]; t.LI = new int[t.I.Length]; t.LB = new bool[t.B.Length];
                 for (int i = 0; i < t.F.Length; i++) t.LF[i] = t.F[i].Value;
                 for (int i = 0; i < t.I.Length; i++) t.LI[i] = t.I[i].Value;
@@ -477,10 +493,14 @@ namespace MSCCoop.Sync
                 }
                 if (accept && relay) outCount++;
 
-                if (accept && state.Length > 0 && pm.ActiveStateName != state && pm.enabled && pm.gameObject.activeInHierarchy &&
+                if (accept && state.Length > 0 && !(t != null ? t.NoForce : BuildsJoints(pm)) && pm.ActiveStateName != state && pm.enabled && pm.gameObject.activeInHierarchy &&
                     !FsmSync.IsInputState(pm.Fsm.ActiveState) && !FsmSync.IsInputState(pm.Fsm.GetState(state)))
                 {
-                    if (FsmSync.ForceState(pm.Fsm, state))
+                    bool forced;
+                    WorldVarSync.BeginRemote();
+                    try { forced = FsmSync.ForceState(pm.Fsm, state); }
+                    finally { WorldVarSync.EndRemote(); }
+                    if (forced)
                     {
                         StatesApplied++;
                         if (t != null) { t.SeenState = state; t.SentState = state; t.StateSince = Time.realtimeSinceStartup; }

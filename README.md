@@ -13,10 +13,12 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
 5. **Tarkistussummat:** host lähettää 2 s välein tarkisteen kaikista levossa olevista objekteista. Jos tarkiste ei täsmää kahdesti peräkkäin, objektit lähetetään uudestaan.
 6. **Pelilogiikan tarkisteet:** jokaisen FSM:n auktoriteetti (auton/esineen omistaja, muuten host) lähettää vuorotellen
    tarkisteen asettuneiden FSM:ien arvoista. Jos vastaanottajan kopio poikkeaa kahdesti, se pyytää ko. FSM:n arvot uudelleen.
-7. **Jaetut globaalit** (kello, sää, rahat ...) lähetetään 5 s välein kokonaan, joten paikallinen muutos ei jää voimaan.
+7. **Jaetut globaalit** (kello, sää ...) lähetetään 2 s välein kokonaan, joten paikallinen muutos ei jää voimaan.
+   Rahat ovat hostin, mutta pelaajan omat rahamuutokset (kirjekuoret, lahjapaketin rahat, laskut, ostokset) lähetetään
+   hostille erotuksena, ja host lisää ne. Toisen koneen toistamien tapahtumien rahavaikutusta ei lasketa kahdesti.
 8. **Uudelleenliittyminen:** liittyjä saa hostin nykytilan (objektit, FSM-arvot, NPC:t), ei pelkkää tallennusta.
 
-## Mitä toimii nyt (v0.5.1)
+## Mitä toimii nyt (v0.5.2)
 
 - Steam-lobby, kutsut ja liittyminen kaverilistasta
 - Tallennuksen siirto, varmuuskopio ja palautus
@@ -38,6 +40,11 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
   poistuu auton viereen. Traktorin kärryn (FLATBED) päällä seisoessa Y:llä pysyt kärryssä kyydissä. Kyydissä oleva
   ei ota autoa omistukseensa, kuski ajaa normaalisti, ja muut näkevät sinut istumassa autossa
 - Irtotavarat (`PART`/`ITEM`): poimiminen, heittäminen ja töniminen
+- Kädessä pidettävien esineiden käyttö (lahjapaketin avaus, rahojen otto, kirjekuoret, ruoka ...) välitetään muille,
+  myös pelaajalta hostille. Peli siirtää kädessä olevan esineen PLAYER-hierarkiaan, joten aiemmin nämä jäivät pois
+- Moottorinostin: varren korkeus (pumppaus ylös/alas) välitetään sille, joka ei pumppaa. Koukkujen kosketusalueet,
+  pultit ja moottorin kiinnitys seuraavat nostimen omistajan FSM-arvoja (liitoksia rakentavia FSM:iä ei pakoteta
+  suoraan tilaan, vaan ne kulkevat samat siirtymät itse)
 - Desync-tarkistus ja automaattinen korjaus
 - Kehittäjädumppi FSM:istä (seuraavia vaiheita varten)
 - **Tallenna ja lopeta** (ESC-valikon yläreunassa, myös F8-ikkunassa): hostilla ajaa pelin oman tallennuksen
@@ -50,6 +57,8 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
   noin 5 s välein). Rahat ovat edelleen yhteiset (hostin)
 
 ## Ei vielä (seuraavat vaiheet)
+
+- Rahamuutos, joka tapahtuu toistetussa FSM-tapahtumassa vasta viiveen jälkeen (Wait-tila), voi laskeutua väärälle koneelle
 
 - Kuolema: pelaaja palaa valikkoon ja voi liittyä uudelleen (ei erillistä respawnia)
 - Nukkuessa aika kulkee hostin mukaan (asiakkaan oma aikahyppy korjautuu hostin arvoon)

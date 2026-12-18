@@ -31,6 +31,9 @@ namespace MSCCoop.Sync
         public static string HookError = "";
 
         // roots whose FSMs are per-player (camera, hands, HUD, menus) and must never be replicated
+        /// <summary>FSMs whose effect another system syncs (e.g. the motor hoist pump): never replicate their transitions.</summary>
+        public static readonly HashSet<Fsm> NoReplicate = new HashSet<Fsm>();
+
         public static readonly HashSet<string> ExcludedRoots = new HashSet<string> { "PLAYER", "GUI", "Systems", "MSCCoop" };
 
         static readonly HashSet<string> InputActions = new HashSet<string>
@@ -111,12 +114,6 @@ namespace MSCCoop.Sync
             foreach (var f in v.FloatVariables)
                 if (f != null && (f.Name == "OpenLockJointTorque" || f.Name == "LockStrenght")) return true;
             return false;
-        }
-
-        static string RootName(Fsm fsm)
-        {
-            var go = fsm.GameObject;
-            return go != null ? go.transform.root.name : "";
         }
 
         static int edgeFrame = -1;
@@ -320,11 +317,23 @@ namespace MSCCoop.Sync
             return ++r[1] <= 30;
         }
 
+        /// <summary>
+        /// Per-player hierarchy (camera, hands, HUD) - except synced objects the player is holding:
+        /// the game parents a held item under PLAYER's hand, and opening / using it there (gift
+        /// package, envelope, food ...) is a world interaction like any other.
+        /// </summary>
+        public bool IsPerPlayer(Transform tr)
+        {
+            if (!ExcludedRoots.Contains(tr.root.name)) return false;
+            for (var t = tr; t != null; t = t.parent) if (objs.Find(t.gameObject) != null) return false;
+            return true;
+        }
+
         void OnLocalTransition(Fsm fsm, FsmTransition t)
         {
             if (!Ready) return;
-            if (fsm.GameObject == null || ExcludedRoots.Contains(RootName(fsm))) return;
-            if (IsLocalDoor(fsm)) return;
+            if (fsm.GameObject == null || IsPerPlayer(fsm.GameObject.transform)) return;
+            if (IsLocalDoor(fsm) || NoReplicate.Contains(fsm)) return;
             if (!CausedByLocalInput(fsm, t)) return;
             if (fsm.GetState(t.ToState) == null) return;
             if (!RateOk(fsm)) { Dropped++; return; }
@@ -472,7 +481,9 @@ namespace MSCCoop.Sync
                 return;
             }
             if (IsLocalDoor(pm.Fsm)) return; // peers on an older build may still send these
-            Apply(pm.Fsm, fromState, evName, toState);
+            WorldVarSync.BeginRemote();
+            try { Apply(pm.Fsm, fromState, evName, toState); }
+            finally { WorldVarSync.EndRemote(); }
         }
 
         void Apply(Fsm fsm, string fromState, string evName, string toState)

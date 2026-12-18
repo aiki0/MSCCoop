@@ -3,7 +3,7 @@ namespace MSCCoop.Net
     static class Protocol
     {
         /// <summary>Bump whenever wire format changes. Peers with different values refuse each other.</summary>
-        public const ushort Version = 4;
+        public const ushort Version = 5;
         public const int MaxPlayers = 4;
         public const int ChReliable = 0;
         public const int ChUnreliable = 1;
@@ -52,6 +52,8 @@ namespace MSCCoop.Net
 
         // game logic
         WorldVars = 60,     // h->c  changed globals + clock/weather FSM vars
+        MoneyDelta = 61,    // c->h  money the client gained / spent locally (host adds it)
+        HoistAngle = 62,    // any   motor hoist arm angle from whoever pumps it (relayed by host)
         FsmEvent = 70,      // any   player-caused PlayMaker transition (relayed by host)
         NpcStates = 75,     // h->c  NPC people transform chains
         FsmVars = 72,

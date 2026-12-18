@@ -35,7 +35,75 @@ namespace MSCCoop.Sync
         };
         static MethodInfo switchState = typeof(Fsm).GetMethod("SwitchState", BindingFlags.Instance | BindingFlags.NonPublic);
 
-        public WorldVarSync(Session session) { s = session; }
+        public WorldVarSync(Session session) { s = session; instance = this; }
+
+        // ------------------------------------------------------------ money
+        // Money is host-authoritative, but most money changes come from interactions one player does
+        // locally (envelope / gift money, bills, shop). The client sends each local change as a delta,
+        // the host adds it and broadcasts the result. Changes made by REPLAYED remote interactions are
+        // not local: the client absorbs them, the host undoes them (the originator's delta carries them).
+
+        static WorldVarSync instance;
+        FsmFloat money;
+        float moneyKnown, holdMoneyUntil;
+        bool moneyTracking;
+        static int remoteDepth;
+        static float remoteBefore;
+        public int MoneyDeltasSent, MoneyDeltasApplied;
+
+        FsmFloat Money()
+        {
+            if (money == null) money = PlayMakerGlobals.Instance.Variables.FindFsmFloat("PlayerMoney");
+            return money;
+        }
+
+        /// <summary>Client: send money changes made on this machine since the last check.</summary>
+        public void TrackMoney()
+        {
+            if (!s.IsClient) return;
+            var m = Money();
+            if (m == null) return;
+            if (!moneyTracking) { moneyTracking = true; moneyKnown = m.Value; return; }
+            float d = m.Value - moneyKnown;
+            if (Mathf.Abs(d) < 0.001f) return;
+            moneyKnown = m.Value;
+            var w = s.Begin(Msg.MoneyDelta); w.F32(d);
+            s.SendToHost(w, true);
+            MoneyDeltasSent++;
+            holdMoneyUntil = Time.realtimeSinceStartup + 2f; // the host's next values don't include it yet
+            Log.Dbg("money delta sent " + d);
+        }
+
+        public void OnMoneyDelta(Peer from, NetReader r)
+        {
+            float d = r.F32();
+            var m = Money();
+            if (m == null || float.IsNaN(d) || float.IsInfinity(d)) return;
+            m.Value += d;
+            MoneyDeltasApplied++;
+            Log.Dbg("money delta from " + from.Name + ": " + d + " -> " + m.Value);
+        }
+
+        /// <summary>Around replaying another machine's interaction (FSM event / forced state).</summary>
+        public static void BeginRemote()
+        {
+            if (remoteDepth++ > 0 || instance == null) return;
+            var m = instance.Money();
+            remoteBefore = m != null ? m.Value : 0f;
+        }
+
+        public static void EndRemote()
+        {
+            if (--remoteDepth > 0 || instance == null || !instance.s.Active) return;
+            var m = instance.Money();
+            if (m == null) return;
+            float d = m.Value - remoteBefore;
+            if (Mathf.Abs(d) < 0.001f) return;
+            if (instance.s.IsHost) m.Value = remoteBefore;           // the client's own delta carries it
+            else if (instance.moneyTracking) instance.moneyKnown += d; // the host's money already has it
+        }
+
+        void ResetMoney() { money = null; moneyTracking = false; holdMoneyUntil = 0; remoteDepth = 0; }
 
         public static bool IsShared(string name)
         {
@@ -47,6 +115,7 @@ namespace MSCCoop.Sync
         public void OnWorldLoaded()
         {
             lastSent.Clear();
+            ResetMoney();
             foreach (var m in mirrors) m.Pm = null;
             foreach (var pm in Resources.FindObjectsOfTypeAll<PlayMakerFSM>())
             {
@@ -142,7 +211,18 @@ namespace MSCCoop.Sync
                 }
                 switch (type)
                 {
-                    case 0: { float val = r.F32(); var v = vars != null ? vars.FindFsmFloat(name) : null; if (v != null && v.Value != val) v.Value = val; break; }
+                    case 0:
+                    {
+                        float val = r.F32(); var v = vars != null ? vars.FindFsmFloat(name) : null;
+                        if (v != null && v == Money())
+                        {
+                            if (moneyTracking) TrackMoney(); // a local change not sent yet must not be overwritten
+                            if (Time.realtimeSinceStartup < holdMoneyUntil) break;
+                            moneyKnown = val;
+                        }
+                        if (v != null && v.Value != val) v.Value = val;
+                        break;
+                    }
                     case 1: { int val = (int)r.U32(); var v = vars != null ? vars.FindFsmInt(name) : null; if (v != null && v.Value != val) { v.Value = val; Mark(m, refresh); } break; }
                     case 2: { bool val = r.Bool(); var v = vars != null ? vars.FindFsmBool(name) : null; if (v != null && v.Value != val) v.Value = val; break; }
                     case 3: { string val = r.Str(); var v = vars != null ? vars.FindFsmString(name) : null; if (v != null && v.Value != val) v.Value = val; break; }

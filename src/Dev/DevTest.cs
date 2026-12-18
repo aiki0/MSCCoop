@@ -234,7 +234,7 @@ namespace MSCCoop.Dev
                     break;
                 case 4:
                     HostNetTests();
-                    step = 5; stepAt = Now + 112f;
+                    step = 5; stepAt = Now + 160f;
                     break;
                 case 5:
                     // US-005: client leaves and joins again; meanwhile the world changes
@@ -304,7 +304,7 @@ namespace MSCCoop.Dev
                     foreach (var f in new[] { "defaultES2File.txt", "items.txt" })
                     {
                         string fp = Path.Combine(SaveSync.SaveDir, f);
-                        game &= File.Exists(fp) && File.GetLastWriteTimeUtc(fp) >= since.AddSeconds(-1);
+                        game = game && File.Exists(fp) && File.GetLastWriteTimeUtc(fp) >= since.AddSeconds(-1);
                     }
                     if ((sidecar && game) || Now >= clientDeadline)
                     {
@@ -370,7 +370,7 @@ namespace MSCCoop.Dev
                 case 3:
                     MoveClientAway();
                     ClientNetTests();
-                    step = 4; stepAt = Now + 150f;
+                    step = 4; stepAt = Now + 215f;
                     break;
                 case 4:
                     Fail("done", "host never finished");
@@ -503,6 +503,76 @@ namespace MSCCoop.Dev
             }
 
             DevDump.Run(rt.SettingsDir);
+            Probe();
+        }
+
+        /// <summary>Detailed dump (hierarchy, physics, FSM actions) of the objects the interaction tests use.</summary>
+        void Probe()
+        {
+            var sb = new StringBuilder();
+            var keys = new[] { "holiday present", "playermailbox", "motor hoist" };
+            foreach (var tr in Resources.FindObjectsOfTypeAll<Transform>())
+            {
+                if (tr == null || tr.hideFlags != HideFlags.None || tr.root.gameObject.hideFlags != HideFlags.None) continue;
+                string path = ObjectSync.PathOf(tr), low = path.ToLowerInvariant();
+                bool hit = false; foreach (var k in keys) if (low.Contains(k)) hit = true;
+                if (!hit) continue;
+                var rb = tr.GetComponent<Rigidbody>();
+                var o = rt.Objs.Find(tr.gameObject);
+                sb.Append("T ").Append(path).Append(" tag=").Append(tr.tag).Append(" layer=").Append(tr.gameObject.layer)
+                  .Append(" active=").Append(tr.gameObject.activeInHierarchy);
+                if (rb != null) sb.Append(" RB kin=").Append(rb.isKinematic).Append(" mass=").Append(rb.mass).Append(" class=").Append(ObjectSync.Classify(rb));
+                foreach (var j in tr.GetComponents<Joint>()) sb.Append(" JOINT ").Append(j.GetType().Name).Append("->").Append(j.connectedBody != null ? ObjectSync.PathOf(j.connectedBody.transform) : "world");
+                if (o != null) sb.Append(" NETOBJ ").Append(o.Id).Append(' ').Append(o.Kind);
+                foreach (var c in tr.GetComponents<Component>()) if (c != null && !(c is Transform) && !(c is PlayMakerFSM)) sb.Append(" [").Append(c.GetType().Name).Append(']');
+                sb.AppendLine();
+                foreach (var pm in tr.GetComponents<PlayMakerFSM>())
+                {
+                    sb.Append("  FSM <").Append(pm.FsmName).Append("> state=").Append(pm.ActiveStateName).Append(" enabled=").Append(pm.enabled).AppendLine();
+                    try
+                    {
+                        foreach (var gt in pm.FsmGlobalTransitions) sb.Append("    GLOBAL ").Append(gt.EventName).Append(" -> ").Append(gt.ToState).AppendLine();
+                        foreach (var st in pm.FsmStates)
+                        {
+                            sb.Append("    [").Append(st.Name).Append("]");
+                            foreach (var t in st.Transitions) sb.Append(" ").Append(t.EventName).Append("->").Append(t.ToState);
+                            sb.AppendLine();
+                            foreach (var a in st.Actions)
+                            {
+                                if (a == null) continue;
+                                sb.Append("      ").Append(a.GetType().Name).Append(':');
+                                foreach (var f in a.GetType().GetFields())
+                                {
+                                    object v = f.GetValue(a); string s = null;
+                                    if (v == null) continue;
+                                    if (v is NamedVariable) { var nv = (NamedVariable)v; s = (nv.UseVariable ? "$" + nv.Name + "=" : "") + Describe(nv); }
+                                    else if (v is FsmEvent) s = "!" + ((FsmEvent)v).Name;
+                                    else if (v is FsmOwnerDefault) { var od = (FsmOwnerDefault)v; s = od.OwnerOption == OwnerDefaultOption.UseOwner ? "owner" : "$" + od.GameObject.Name + "=" + Describe(od.GameObject); }
+                                    else if (v is FsmEventTarget) { var et = (FsmEventTarget)v; s = et.target + (et.fsmName != null ? "/" + et.fsmName.Value : ""); }
+                                    else if (v is string || v.GetType().IsPrimitive || v.GetType().IsEnum) s = v.ToString();
+                                    if (s != null && f.Name != "Name" && f.Name != "Enabled" && f.Name != "IsOpen" && f.Name != "Active" && f.Name != "Finished")
+                                        sb.Append(' ').Append(f.Name).Append('=').Append(s);
+                                }
+                                sb.AppendLine();
+                            }
+                        }
+                    }
+                    catch (Exception e) { sb.Append("    ERR ").Append(e.Message).AppendLine(); }
+                }
+            }
+            try { File.WriteAllText(Path.Combine(rt.SettingsDir, "probe_" + (isHost ? "host" : "client") + ".txt"), sb.ToString()); } catch { }
+        }
+
+        static string Describe(NamedVariable nv)
+        {
+            try
+            {
+                var go = nv as FsmGameObject; if (go != null) return go.Value != null ? go.Value.name : "null";
+                var p = nv.GetType().GetProperty("Value");
+                object v = p != null ? p.GetValue(nv, null) : null;
+                return v != null ? v.ToString() : "null";
+            }
+            catch { return "?"; }
         }
 
         NetObj PickRestingItem(HashSet<uint> avoid)
@@ -592,6 +662,16 @@ namespace MSCCoop.Dev
 
             // T24-T27: client rides as a passenger in the host-driven SATSUMA, then on the trailer
             After(92f, HostRideTest);
+
+            // T40: client opens the holiday gift package and takes the money inside
+            After(108f, () => SendDev("client-present"));
+
+            // T41: money the client gains through a local-only interaction (mailbox envelope) reaches the host
+            After(130f, () => SendDev("client-money"));
+
+            // T42 / T43: motor hoist: client pumps the arm, host hooks (engine block triggers)
+            After(100f, HostHoistHookTest);
+            After(118f, () => SendDev("client-hoist"));
         }
 
         // ============================================================ ride (passenger / trailer)
@@ -641,7 +721,7 @@ namespace MSCCoop.Dev
             After(1.5f, () => PushVehicle(sat, 3f, 4f));
             After(3.2f, () => CheckRiderAvatar("T24-seat-avatar", sat, true));
             After(3.3f, () => SendDev("ride-check@T24-seat@" + sat.Id));
-            After(5.5f, () => StopPushing(sat, "T24-host-keeps-car"));
+            After(5.5f, () => StopPushing(sat, "T30-host-keeps-car"));
             After(6.5f, () =>
             {
                 NetObj flat = null;
@@ -774,45 +854,10 @@ namespace MSCCoop.Dev
                 if (idleClickOnly && !FsmSync.IsClickState(pm.Fsm.ActiveState)) continue;
                 if (firedFsms.Contains(pm) || FsmSync.ExcludedRoots.Contains(pm.transform.root.name) || !where(pm)) continue;
                 if (pm.FsmName == "Removal" || pm.FsmName == "Assembly" || pm.FsmName == "Screw") continue; // not a switch: would take the car apart
-                var st = pm.Fsm.ActiveState;
-                if (st == null) continue;
-                // like a player: if the FSM first waits for the mouse to point at it ("Wait player"),
-                // hover locally (not replicated, raycasts never are) to reach the click state
-                FsmState inputState = null;
-                var queue = new List<FsmState> { st };
-                for (int qi = 0; qi < queue.Count && qi < 12 && inputState == null; qi++)
-                {
-                    if (IsClickState(queue[qi])) { inputState = queue[qi]; break; }
-                    foreach (var t in queue[qi].Transitions)
-                    {
-                        var to = t != null ? pm.Fsm.GetState(t.ToState) : null;
-                        if (to != null && !queue.Contains(to)) queue.Add(to);
-                    }
-                }
-                if (inputState == null) continue;
-                // the event the click action sends (e.g. GetMouseButtonDown.sendEvent) is the press
-                var clickEvents = new List<string>();
-                foreach (var act in inputState.Actions)
-                {
-                    if (act == null) continue;
-                    foreach (var f in act.GetType().GetFields())
-                        if (f.FieldType == typeof(FsmEvent)) { var ev = f.GetValue(act) as FsmEvent; if (ev != null) clickEvents.Add(ev.Name); }
-                }
-                foreach (var t in inputState.Transitions)
-                {
-                    if (t != null && t.FsmEvent != null && clickEvents.Contains(t.EventName) && t.ToState != inputState.Name &&
-                        pm.Fsm.GetState(t.ToState) != null && t.EventName.IndexOf("MOUSE", StringComparison.OrdinalIgnoreCase) < 0)
-                    { chosen = pm; tr = t; break; }
-                }
-                if (chosen != null) { clickFrom = inputState.Name; break; }
-                foreach (var t in inputState.Transitions)
-                {
-                    if (t == null || t.FsmEvent == null || t.EventName == "FINISHED" || pm.Fsm.GetState(t.ToState) == null) continue;
-                    if (t.EventName.IndexOf("MOUSE", StringComparison.OrdinalIgnoreCase) >= 0 && t.EventName.IndexOf("DOWN", StringComparison.OrdinalIgnoreCase) < 0 &&
-                        t.EventName.IndexOf("UP", StringComparison.OrdinalIgnoreCase) < 0) continue; // hover enter/exit, not a press
-                    chosen = pm; tr = t; break;
-                }
-                if (chosen != null) { clickFrom = inputState.Name; break; }
+                FsmState inputState; FsmTransition click;
+                if (!FindClick(pm, out inputState, out click)) continue;
+                chosen = pm; tr = click; clickFrom = inputState.Name;
+                break;
             }
             }
             if (chosen == null)
@@ -857,7 +902,93 @@ namespace MSCCoop.Dev
             After(5f, () => SendDev("expect-fsm\t" + key + "\t" + chosen.ActiveStateName + "\t" + test));
         }
 
+        /// <summary>
+        /// The press a player would make on this FSM: from the active state follow transitions (like
+        /// the mouse pointing at the object, "Wait player" -> "Wait button") to a state that waits for a
+        /// button / key, and pick the transition its click action sends.
+        /// </summary>
+        static bool FindClick(PlayMakerFSM pm, out FsmState inputState, out FsmTransition click, bool allowFinished = false)
+        {
+            inputState = null; click = null;
+            var st = pm.Fsm.ActiveState;
+            if (st == null) return false;
+            var queue = new List<FsmState> { st };
+            for (int qi = 0; qi < queue.Count && qi < 12 && inputState == null; qi++)
+            {
+                if (IsClickState(queue[qi])) { inputState = queue[qi]; break; }
+                foreach (var t in queue[qi].Transitions)
+                {
+                    var to = t != null ? pm.Fsm.GetState(t.ToState) : null;
+                    if (to != null && !queue.Contains(to)) queue.Add(to);
+                }
+            }
+            if (inputState == null) return false;
+            // the event the click action sends (e.g. GetMouseButtonDown.sendEvent) is the press
+            var clickEvents = new List<string>();
+            foreach (var act in inputState.Actions)
+            {
+                if (act == null) continue;
+                // (hover actions in the same state send FINISHED on mouse-off: that is not the press)
+                if (allowFinished && !IsClickAction(act)) continue;
+                foreach (var f in act.GetType().GetFields())
+                    if (f.FieldType == typeof(FsmEvent)) { var ev = f.GetValue(act) as FsmEvent; if (ev != null) clickEvents.Add(ev.Name); }
+            }
+            foreach (var t in inputState.Transitions)
+            {
+                if (t != null && t.FsmEvent != null && clickEvents.Contains(t.EventName) && t.ToState != inputState.Name &&
+                    pm.Fsm.GetState(t.ToState) != null && t.EventName.IndexOf("MOUSE", StringComparison.OrdinalIgnoreCase) < 0)
+                { click = t; return true; }
+            }
+            foreach (var t in inputState.Transitions)
+            {
+                if (t == null || t.FsmEvent == null || t.EventName == "FINISHED" || pm.Fsm.GetState(t.ToState) == null) continue;
+                if (t.EventName.IndexOf("MOUSE", StringComparison.OrdinalIgnoreCase) >= 0 && t.EventName.IndexOf("DOWN", StringComparison.OrdinalIgnoreCase) < 0 &&
+                    t.EventName.IndexOf("UP", StringComparison.OrdinalIgnoreCase) < 0) continue; // hover enter/exit, not a press
+                click = t; return true;
+            }
+            // a click action that just finishes its state (GetButtonDown without sendEvent)
+            if (allowFinished)
+                foreach (var t in inputState.Transitions)
+                    if (t != null && t.EventName == "FINISHED" && pm.Fsm.GetState(t.ToState) != null) { click = t; return true; }
+            return false;
+        }
+
+        /// <summary>A player's press on this FSM through the real path: hover locally, input edge, click event.</summary>
+        bool PlayerClick(PlayMakerFSM pm, string test)
+        {
+            FsmState from; FsmTransition t;
+            if (!FindClick(pm, out from, out t, true)) { Line("INFO " + test + ": no click state in " + Describe(pm)); return false; }
+            if (pm.ActiveStateName != from.Name) FsmSync.ForceState(pm.Fsm, from.Name);
+            // a hover state ("Wait button") leaves itself at once when nothing is under the test's
+            // mouse: sit in it without running its actions, as if the player were pointing at the object
+            if (pm.ActiveStateName != from.Name) SetActiveStateQuietly(pm.Fsm, from);
+            int sent = rt.Fsms.Sent;
+            FsmSync.ForceInputEdge = true;
+            try { pm.Fsm.Event(t.FsmEvent); }
+            finally { FsmSync.ForceInputEdge = false; }
+            Line(test + " click " + Describe(pm) + " " + from.Name + " --" + t.EventName + "--> " + t.ToState + " now " + pm.ActiveStateName +
+                 " (replicated " + (rt.Fsms.Sent - sent) + ")");
+            return rt.Fsms.Sent > sent;
+        }
+
+        static void SetActiveStateQuietly(Fsm fsm, FsmState st)
+        {
+            foreach (var f in typeof(Fsm).GetFields(System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Public))
+            {
+                if (f.FieldType == typeof(FsmState) && f.Name.IndexOf("activeState", StringComparison.OrdinalIgnoreCase) >= 0) f.SetValue(fsm, st);
+                else if (f.FieldType == typeof(string) && f.Name.IndexOf("activeStateName", StringComparison.OrdinalIgnoreCase) >= 0) f.SetValue(fsm, st.Name);
+            }
+        }
+
+        static string Describe(PlayMakerFSM pm) { return ObjectSync.PathOf(pm.transform) + " <" + pm.FsmName + ">"; }
+
         /// <summary>A state that reacts to a button / key press (not just the mouse hovering over something).</summary>
+        static bool IsClickAction(FsmStateAction a)
+        {
+            string n = a.GetType().Name;
+            return n.StartsWith("GetMouseButton") || n.StartsWith("GetButton") || n.StartsWith("GetKey") || n.StartsWith("CInputGet");
+        }
+
         static bool IsClickState(FsmState st)
         {
             try
@@ -932,6 +1063,135 @@ namespace MSCCoop.Dev
                 Line("T21 tampered HouseElectricityKWH locally");
                 After(3f, () => SendDev("req-global@HouseElectricityKWH@T21-global-heal"));
             }
+        }
+
+        static FsmFloat MoneyVar { get { return PlayMakerGlobals.Instance.Variables.FindFsmFloat("PlayerMoney"); } }
+
+        static PlayMakerFSM FindFsm(string fsmName, Func<PlayMakerFSM, bool> where)
+        {
+            PlayMakerFSM best = null;
+            foreach (var pm in Resources.FindObjectsOfTypeAll<PlayMakerFSM>())
+            {
+                if (pm == null || pm.hideFlags != HideFlags.None || pm.FsmName != fsmName || !where(pm)) continue;
+                if (best == null || (pm.gameObject.activeInHierarchy && !best.gameObject.activeInHierarchy)) best = pm;
+            }
+            return best;
+        }
+
+        /// <summary>
+        /// T40: the client opens the holiday present held in its hand (the game parents held items under
+        /// PLAYER) and takes the money inside. The host must see the package opened and get the money,
+        /// and the client's money must stay after the host's periodic full resend of the globals.
+        /// </summary>
+        void ClientPresentTest()
+        {
+            var use = FindFsm("Use", pm => pm.gameObject.name.StartsWith("holiday present"));
+            if (use == null || !use.gameObject.activeInHierarchy) { Fail("T40-present", "no active holiday present here"); return; }
+            var o = rt.Objs.Find(use.gameObject);
+            var money = MoneyVar;
+            float before = money.Value;
+            string key = rt.Fsms.AddressKey(use);
+            Line("T40 present " + Describe(use) + " state " + use.ActiveStateName + " netobj " + (o != null ? o.Id.ToString() : "-") + " money " + before);
+            if (o != null) { rt.Objs.ForceLocked.Add(o.Id); rt.Objs.Claim(o, true); }
+            After(1.5f, () =>
+            {
+                // hold it like the game does: under the player's hand
+                var pivot = rt.Players.Local.Player != null ? FindChild(rt.Players.Local.Player.transform, "ItemPivot") : null;
+                var tr = use.transform; var oldParent = tr.parent; var rb = use.GetComponent<Rigidbody>();
+                bool kin = rb != null && rb.isKinematic;
+                if (pivot != null) { if (rb != null) rb.isKinematic = true; tr.SetParent(pivot, true); }
+                Line("T40 holding present under " + (pivot != null ? ObjectSync.PathOf(pivot) : "(no ItemPivot)"));
+                bool sent = PlayerClick(use, "T40-present-open");
+                Check("T40-present-open-sent", sent, "client replicated the opening");
+                After(0.5f, () =>
+                {
+                    if (tr != null && tr.parent == pivot && pivot != null) { tr.SetParent(oldParent, true); if (rb != null) rb.isKinematic = kin; }
+                    if (o != null) { rt.Objs.ForceLocked.Remove(o.Id); if (o.Alive) rt.Objs.ReleaseLock(o); }
+                });
+                After(3f, () =>
+                {
+                    string state = use != null && use.gameObject.activeInHierarchy ? use.ActiveStateName : "<gone>";
+                    Line("T40 present after opening: " + state);
+                    var cash = FindFsm("Use", pm => pm.gameObject.name == "Money" && ObjectSync.PathOf(pm.transform).Contains("holiday present") && pm.gameObject.activeInHierarchy);
+                    if (cash == null) cash = FindFsm("Use", pm => pm.gameObject.name == "Money" && pm.gameObject.activeInHierarchy);
+                    if (cash == null) { Fail("T40-present-money", "no money in the opened present"); return; }
+                    PlayerClick(cash, "T40-present-money");
+                    After(1.5f, () => Check("T40-client-money-gain", money.Value > before + 0.5f, "before " + before + " now " + money.Value));
+                    After(12f, () =>
+                    {
+                        Check("T40-client-money-stays", money.Value > before + 0.5f, "before " + before + " after 12 s " + money.Value);
+                        string st = use != null && use.gameObject.activeInHierarchy ? use.ActiveStateName : "<gone>";
+                        SendDev("expect-fsm-or-gone@" + key.Replace('\t', '@') + "@" + st + "@T40-host-present");
+                        SendDev("expect-money@" + before.ToString("R") + "@" + money.Value.ToString("R") + "@T40-host-money");
+                    });
+                });
+            });
+        }
+
+        /// <summary>T41: a local-only money change on the client (envelope money) is added on the host and stays.</summary>
+        void ClientMoneyTest()
+        {
+            var money = MoneyVar;
+            float before = money.Value;
+            money.Value += 75f;
+            Line("T41 client took 75 mk locally: " + before + " -> " + money.Value);
+            After(10f, () =>
+            {
+                Check("T41-client-money-stays", Mathf.Abs(money.Value - (before + 75f)) < 0.01f, "before " + before + " after 10 s " + money.Value);
+                SendDev("expect-money@" + before.ToString("R") + "@" + money.Value.ToString("R") + "@T41-host-money");
+            });
+        }
+
+        /// <summary>T42: the client pumps the motor hoist arm up (what the Usage FSM's "Up" state does every frame).</summary>
+        void ClientHoistTest()
+        {
+            if (rt.Hoists.List.Count == 0) { Fail("T42-hoist-arm", "no motor hoist here"); return; }
+            var h = rt.Hoists.List[0];
+            float start = h.Angle.Value;
+            float dir = start > 370f ? -1f : 1f;
+            Line("T42 pumping hoist " + h.Base.Id + " from angle " + start);
+            EveryFrame(1.5f, () =>
+            {
+                h.Angle.Value = Mathf.Clamp(h.Angle.Value + 0.07f * dir, 330f, 380f);
+                var e = h.Arm.localEulerAngles; e.x = h.Angle.Value; h.Arm.localEulerAngles = e;
+            });
+            After(4f, () =>
+            {
+                Check("T42-hoist-pumped-here", Mathf.Abs(h.Angle.Value - start) > 1f, "angle " + start + " -> " + h.Angle.Value);
+                SendDev("expect-hoist@" + h.Base.Id + "@" + h.Angle.Value.ToString("R") + "@T42-hoist-arm");
+            });
+        }
+
+        /// <summary>T43: the engine block reaches both hook triggers on the host; the client's hook must follow (bolts appear).</summary>
+        void HostHoistHookTest()
+        {
+            var hook = FindFsm("Hook", pm => pm.gameObject.name == "Hoist" && pm.FsmVariables.FindFsmBool("Trigger1") != null && pm.gameObject.activeInHierarchy);
+            if (hook == null) { Fail("T43-hoist-hook", "no motor hoist Hook FSM"); return; }
+            var t1 = hook.FsmVariables.FindFsmBool("Trigger1"); var t2 = hook.FsmVariables.FindFsmBool("Trigger2");
+            string key = rt.Fsms.AddressKey(hook);
+            Line("T43 block at the hoist hooks: " + Describe(hook) + " state " + hook.ActiveStateName);
+            t1.Value = true; t2.Value = true;
+            After(6f, () =>
+            {
+                var bolts = hook.transform.Find("Hooks/Bolts");
+                bool b = bolts != null && bolts.gameObject.activeSelf;
+                Line("T43 host hook " + hook.ActiveStateName + " bolts " + b);
+                Check("T43-hoist-hook-host", hook.ActiveStateName == "Trigger" && b, "state " + hook.ActiveStateName + " bolts " + b);
+                SendDev("expect-hook@" + key.Replace('\t', '@') + "@" + hook.ActiveStateName + "@" + b + "@T43-hoist-hook");
+                After(2f, () => { t1.Value = false; t2.Value = false; Line("T43 block left the hooks"); });
+                After(10f, () =>
+                {
+                    bool b2 = bolts != null && bolts.gameObject.activeSelf;
+                    SendDev("expect-hook@" + key.Replace('\t', '@') + "@" + hook.ActiveStateName + "@" + b2 + "@T43-hoist-unhook");
+                });
+            });
+        }
+
+        static Transform FindChild(Transform t, string name)
+        {
+            if (t.name == name) return t;
+            for (int i = 0; i < t.childCount; i++) { var r = FindChild(t.GetChild(i), name); if (r != null) return r; }
+            return null;
         }
 
         /// <summary>
@@ -1181,6 +1441,8 @@ namespace MSCCoop.Dev
                 foreach (var pm in UnityEngine.Object.FindObjectsOfType<PlayMakerFSM>())
                 {
                     if (FsmSync.ExcludedRoots.Contains(pm.transform.root.name)) continue;
+                    // not a switch: removing a part (e.g. a Satsuma door) drops it onto the car for later tests
+                    if (pm.FsmName == "Removal" || pm.FsmName == "Assembly" || pm.FsmName == "Screw") continue;
                     if (doorsOnly && pm.gameObject.name.IndexOf("door", StringComparison.OrdinalIgnoreCase) < 0) continue;
                     var st = pm.Fsm.ActiveState;
                     if (st == null || !FsmSync.IsInputState(st)) continue;
@@ -1310,6 +1572,31 @@ namespace MSCCoop.Dev
                     break;
                 case "busy": busy.Add(uint.Parse(p[1])); break;
                 case "client-drive": ClientDriveTests(); break;
+                case "client-present": ClientPresentTest(); break;
+                case "client-money": ClientMoneyTest(); break;
+                case "client-hoist": ClientHoistTest(); break;
+                case "expect-hoist":
+                {
+                    // p: baseId angle test
+                    uint id = uint.Parse(p[1]); float want = float.Parse(p[2]);
+                    HoistSync.Hoist h = null; foreach (var x in rt.Hoists.List) if (x.Base.Id == id) h = x;
+                    if (h == null) { Fail(p[3], "no motor hoist " + id + " here"); break; }
+                    float armX = h.Arm.localEulerAngles.x;
+                    Check(p[3], Mathf.Abs(h.Angle.Value - want) < 0.05f && Mathf.Abs(Mathf.DeltaAngle(armX, want)) < 0.1f,
+                          "angle here " + h.Angle.Value + " arm " + armX + " pumped " + want + " (applied " + rt.Hoists.Applied + ")");
+                    break;
+                }
+                case "expect-hook":
+                {
+                    // p: objId path fsm index state bolts test
+                    var pm = rt.Fsms.ResolveKey(p[1], p[2], p[3], p[4]);
+                    if (pm == null) { Fail(p[7], "Hook FSM not found"); break; }
+                    var bolts = pm.transform.Find("Hooks/Bolts");
+                    bool bActive = bolts != null && bolts.gameObject.activeSelf;
+                    Check(p[7], pm.ActiveStateName == p[5] && bActive.ToString() == p[6],
+                          "here " + pm.ActiveStateName + " bolts " + bActive + ", host " + p[5] + " bolts " + p[6]);
+                    break;
+                }
                 case "ride-seat": case "ride-trailer": case "ride-check": case "ride-end": OnRideDev(p); break;
                 case "req-global":
                 {
@@ -1484,6 +1771,25 @@ namespace MSCCoop.Dev
                     var v = PlayMakerGlobals.Instance.Variables.FindFsmFloat(p[1]);
                     float want = float.Parse(p[2]);
                     Check(p.Length > 3 ? p[3] : "T6-global-" + p[1], v != null && Mathf.Abs(v.Value - want) < 0.01f, "here=" + (v != null ? v.Value.ToString("R") : "null") + " host=" + p[2]);
+                    break;
+                }
+                case "expect-fsm-or-gone":
+                {
+                    // p: objId path fsm index state test
+                    var pm = rt.Fsms.ResolveKey(p[1], p[2], p[3], p[4]);
+                    int got; rt.Fsms.ReceivedByKey.TryGetValue(p[1] + "\t" + p[2] + "\t" + p[3] + "\t" + p[4], out got);
+                    Check(p[6] + "-received", got > 0, "events received for this FSM: " + got);
+                    string here = pm != null && pm.gameObject.activeInHierarchy ? pm.ActiveStateName : "<gone>";
+                    Check(p[6], here == p[5], "here=" + here + " client=" + p[5]);
+                    break;
+                }
+                case "expect-money":
+                {
+                    // p: before clientNow test
+                    float before = float.Parse(p[1]), client = float.Parse(p[2]);
+                    float here = MoneyVar.Value;
+                    Check(p[3], here > before + 0.5f && Mathf.Abs(here - client) < 0.01f, "before " + before + " host " + here + " client " + client +
+                          " (deltas applied " + rt.Vars.MoneyDeltasApplied + ")");
                     break;
                 }
                 case "expect-fsm":
