@@ -9,7 +9,9 @@ $ErrorActionPreference = 'Stop'
 $g = "C:\Program Files (x86)\Steam\steamapps\common"
 $repo = Split-Path -Parent $PSScriptRoot
 
-if (Get-Process mysummercar -ErrorAction SilentlyContinue) { Write-Output "FAIL: a game instance is already running"; exit 2 }
+# only the two test copies count: a normal game (e.g. the developer playing) is left alone
+function Get-TestGames { Get-Process mysummercar -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$g\My Summer Car - Claude*" } }
+if (Get-TestGames) { Write-Output "FAIL: a test game instance is already running"; exit 2 }
 
 if (-not $NoBuild) {
     & dotnet build "$repo\MSCCoop.csproj" -c Release -nologo -v q "-p:GameDir=$g\My Summer Car - Claude1" | Out-Host
@@ -90,7 +92,7 @@ try {
 finally {
     foreach ($id in $pids) { Stop-Process -Id $id -Force -ErrorAction SilentlyContinue }
     # MSCLoader restarts the game when a session returns to the menu: those processes are ours too
-    Get-Process mysummercar -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+    Get-TestGames | Stop-Process -Force -ErrorAction SilentlyContinue
     Start-Sleep -Seconds 1
     [HiddenDesktop]::Close()
 }

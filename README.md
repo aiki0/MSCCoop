@@ -16,7 +16,7 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
 7. **Jaetut globaalit** (kello, sää, rahat ...) lähetetään 5 s välein kokonaan, joten paikallinen muutos ei jää voimaan.
 8. **Uudelleenliittyminen:** liittyjä saa hostin nykytilan (objektit, FSM-arvot, NPC:t), ei pelkkää tallennusta.
 
-## Mitä toimii nyt (v0.4)
+## Mitä toimii nyt (v0.5)
 
 - Steam-lobby, kutsut ja liittyminen kaverilistasta
 - Tallennuksen siirto, varmuuskopio ja palautus
@@ -33,6 +33,10 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
   auton/esineen omistaja on auktoriteetti, muu maailma hostin. Liittyjä saa täyden tilan.
 - Pelaajan kävely kosketusalueisiin (TRIGGER ENTER/EXIT) välitetään muille
 - Ajoneuvot: kuski omistaa auton, muut näkevät interpoloidun liikkeen
+- Kyydissä istuminen (**Y**): jokaisessa autossa on matkustajan paikka (Satsuma, Gifu, Hayosiko, Ferndale,
+  Ruscko, traktori lokasuojalla, mopo kuskin takana). Mene lähelle auton matkustajan puolta ja paina Y; Y uudestaan
+  poistuu auton viereen. Traktorin kärryn (FLATBED) päällä seisoessa Y:llä pysyt kärryssä kyydissä. Kyydissä oleva
+  ei ota autoa omistukseensa, kuski ajaa normaalisti, ja muut näkevät sinut istumassa autossa
 - Irtotavarat (`PART`/`ITEM`): poimiminen, heittäminen ja töniminen
 - Desync-tarkistus ja automaattinen korjaus
 - Kehittäjädumppi FSM:istä (seuraavia vaiheita varten)
@@ -62,8 +66,9 @@ Käännös kopioi `MSCCoop.dll` pelin `Mods`-kansioon. Pelikansion voi vaihtaa: 
 
 `tools\run-devtest.ps1` käynnistää kaksi pelikopiota (`My Summer Car - Claude1` host, `- Claude2` client)
 näkymättömälle Windows-työpöydälle, ajaa ~35 synkkatestiä (esineet, osat, autot, moottori, AI-liikenne, NPC:t,
-FSM-arvot, desync-korjaus, asiakkaan ajama auto, uudelleenliittyminen) ja palauttaa 0 vain jos kaikki menevät läpi.
-`-Visible` näyttää pelit normaalisti.
+FSM-arvot, desync-korjaus, asiakkaan ajama auto, kyydissä istuminen ja kärryn päällä seisominen,
+uudelleenliittyminen) ja palauttaa 0 vain jos kaikki menevät läpi. `-Visible` näyttää pelit normaalisti.
+Skripti käsittelee vain testikopioiden prosesseja, joten tavallinen peli voi olla samaan aikaan auki.
 
 ## Testaus (2 pelaajaa)
 

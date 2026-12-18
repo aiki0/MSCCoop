@@ -120,7 +120,9 @@ namespace MSCCoop.Dev
         public void LateUpdate()
         {
             if (holdPose != null) holdPose();
+            if (lateOnce != null) { var a = lateOnce; lateOnce = null; try { a(); } catch (Exception e) { Fail("late-check", e.Message); } }
         }
+        Action lateOnce; // runs once after the ride system placed the player this frame
 
         public void Update()
         {
@@ -158,6 +160,7 @@ namespace MSCCoop.Dev
                     break;
                 case 2:
                     SelfTests();
+                    foreach (var o in rt.Objs.ById.Values) if (o.Id > initialMaxId) initialMaxId = o.Id;
                     step = 3; clientDeadline = Now + 300f;
                     break;
                 case 3:
@@ -167,7 +170,7 @@ namespace MSCCoop.Dev
                     break;
                 case 4:
                     HostNetTests();
-                    step = 5; stepAt = Now + 96f;
+                    step = 5; stepAt = Now + 112f;
                     break;
                 case 5:
                     // US-005: client leaves and joins again; meanwhile the world changes
@@ -186,7 +189,10 @@ namespace MSCCoop.Dev
                         foreach (var o in rt.Objs.ById.Values) if (o.Owner == firstClient) owned++;
                         Check("T23-reclaimed", ownedBeforeLeave > 0 && owned == 0 && !rt.Net.Peers.ContainsKey(firstClient),
                               "owned before leaving " + ownedBeforeLeave + ", still owned by the gone client " + owned);
-                        awayItem = PickRestingItem(null);
+                        // only objects from the save: a rejoiner cannot bind parts that fell off / were spawned this session
+                        var runtime = new HashSet<uint>();
+                        foreach (var o in rt.Objs.ById.Values) if (o.Id > initialMaxId) runtime.Add(o.Id);
+                        awayItem = PickRestingItem(runtime);
                         if (awayItem != null) { awayItem.Tr.position += new Vector3(0.7f, 1.2f, 0.4f); awayItem.Rb.WakeUp(); Line("T22 moved " + awayItem.Go.name + " while client away"); }
                     }
                     foreach (var p in rt.Net.Peers.Values)
@@ -445,10 +451,170 @@ namespace MSCCoop.Dev
 
             // T17/T18/T20/T21: client drives, owns state, interacts, tampers with a global
             After(76f, () => SendDev("client-drive"));
+
+            // T24-T27: client rides as a passenger in the host-driven SATSUMA, then on the trailer
+            After(92f, HostRideTest);
+        }
+
+        // ============================================================ ride (passenger / trailer)
+
+        void PushVehicle(NetObj v, float secs, float speed)
+        {
+            rt.Objs.ForceLocked.Add(v.Id);
+            rt.Objs.Claim(v, true);
+            var rb = v.Rb; Vector3 dir = v.Tr.forward;
+            EveryFrame(secs, () => { var vel = rb.velocity; Vector3 f = dir * speed; rb.velocity = new Vector3(f.x, vel.y, f.z); rb.WakeUp(); });
+        }
+
+        void StopPushing(NetObj v, string test)
+        {
+            rt.Objs.ForceLocked.Remove(v.Id);
+            rt.Objs.ReleaseLock(v);
+            Check(test, v.Owner == rt.Net.LocalId, "owner=" + v.Owner + " host=" + rt.Net.LocalId + " (" + v.Go.name + ")");
+        }
+
+        /// <summary>Host side: the rider's avatar must sit in / stand on our copy of the vehicle.</summary>
+        void CheckRiderAvatar(string test, NetObj v, bool seat)
+        {
+            RemotePlayer rp = null; foreach (var r in rt.Players.Remote.Values) rp = r;
+            if (rp == null) { Fail(test, "no remote avatar"); return; }
+            Vector3 pos = rp.Root.transform.position;
+            if (seat)
+            {
+                float d = (pos - v.Tr.TransformPoint(Ride.SeatHeadLocal(v))).magnitude;
+                Check(test, rp.VehicleId == v.Id && d < 0.45f, "vehicle " + rp.VehicleId + " want " + v.Id + ", head " + d.ToString("F2") + " m from the passenger seat");
+            }
+            else
+            {
+                var b = Ride.LocalBounds(v); var l = v.Tr.InverseTransformPoint(pos);
+                bool inside = l.x > b.min.x - 0.6f && l.x < b.max.x + 0.6f && l.z > b.min.z - 0.6f && l.z < b.max.z + 0.6f && l.y > b.min.y && l.y < b.max.y + 2.4f;
+                Check(test, rp.VehicleId == v.Id && inside, "vehicle " + rp.VehicleId + " want " + v.Id + ", avatar local " + l + " deck bounds " + b);
+            }
+        }
+
+        void HostRideTest()
+        {
+            var sat = Satsuma();
+            if (sat == null) { Fail("T24", "no SATSUMA"); return; }
+            foreach (var o in rt.Objs.ById.Values)
+                if (o.Kind == ObjKind.Vehicle && o.Alive) Line("INFO seat " + Ride.SeatHeadLocal(o).ToString("F2") + " " + Ride.Describe(o));
+            Line("T24 client rides as passenger in " + sat.Go.name + " (seat " + Ride.SeatHeadLocal(sat) + "), host drives");
+            SendDev("ride-seat@" + sat.Id);
+            After(1.5f, () => PushVehicle(sat, 3f, 4f));
+            After(3.2f, () => CheckRiderAvatar("T24-seat-avatar", sat, true));
+            After(3.3f, () => SendDev("ride-check@T24-seat@" + sat.Id));
+            After(5.5f, () => StopPushing(sat, "T24-host-keeps-car"));
+            After(6.5f, () =>
+            {
+                NetObj flat = null;
+                foreach (var o in rt.Objs.ById.Values) if (o.Alive && Ride.IsTrailer(o)) flat = o;
+                if (flat == null) { Fail("T26", "no FLATBED trailer"); SendDev("ride-end@T27-exit"); return; }
+                Line("T26 client stands on " + flat.Go.name + ", host pulls it");
+                SendDev("ride-trailer@" + flat.Id + "@" + sat.Id);
+                After(1.5f, () => PushVehicle(flat, 3f, 3f));
+                After(3.2f, () => CheckRiderAvatar("T26-trailer-avatar", flat, false));
+                After(3.3f, () => SendDev("ride-check@T26-trailer@" + flat.Id));
+                After(5.5f, () => { StopPushing(flat, "T26-host-keeps-trailer"); SendDev("ride-end@T27-exit@" + flat.Id); });
+            });
+        }
+
+        readonly Dictionary<uint, Vector3> rideStart = new Dictionary<uint, Vector3>();
+
+        /// <summary>Client: after leaving, the player stands beside the vehicle on solid ground, controller back on.</summary>
+        void CheckExit(string test, NetObj v)
+        {
+            var pl = rt.Players.Local.Player;
+            var cc = pl.GetComponent<CharacterController>();
+            var b = Ride.LocalBounds(v); var l = v.Tr.InverseTransformPoint(pl.transform.position);
+            bool outside = l.x < b.min.x || l.x > b.max.x || l.z < b.min.z || l.z > b.max.z;
+            float ground; bool g = rt.Ride.GroundBelow(pl.transform.position + Vector3.up * 0.3f, null, out ground);
+            float gap = g ? pl.transform.position.y - rt.Ride.FeetOffset - ground : 99f;
+            Check(test, !rt.Ride.Active && (cc == null || cc.enabled) && outside && Mathf.Abs(gap) < 0.4f,
+                  "riding=" + rt.Ride.Active + " cc=" + (cc != null ? cc.enabled.ToString() : "none") + " outside=" + outside + " local " + l + " feet-ground gap " + gap.ToString("F2"));
+        }
+
+        void ShotView(string file)
+        {
+            var cam = Camera.main;
+            if (cam == null) return;
+            RenderTexture rtex = null; var prev = cam.targetTexture;
+            try
+            {
+                rtex = new RenderTexture(800, 450, 24);
+                cam.targetTexture = rtex; cam.Render();
+                RenderTexture.active = rtex;
+                var tex = new Texture2D(800, 450, TextureFormat.RGB24, false);
+                tex.ReadPixels(new Rect(0, 0, 800, 450), 0, 0); tex.Apply();
+                RenderTexture.active = null;
+                File.WriteAllBytes(Path.Combine(rt.SettingsDir, file), tex.EncodeToPNG());
+                UnityEngine.Object.Destroy(tex);
+                Line("shot " + file);
+            }
+            catch (Exception e) { Line("shot failed: " + e.Message); }
+            finally { cam.targetTexture = prev; if (rtex != null) UnityEngine.Object.Destroy(rtex); }
+        }
+
+        void OnRideDev(string[] p)
+        {
+            NetObj v;
+            switch (p[0])
+            {
+                case "ride-seat":
+                    if (!rt.Objs.ById.TryGetValue(uint.Parse(p[1]), out v) || !v.Alive) { Fail("T24-seat-local", "vehicle " + p[1] + " not bound"); return; }
+                    rideStart[v.Id] = v.Tr.position;
+                    rt.Ride.StartSeat(v);
+                    Line("T24 seated in " + v.Go.name + " local " + rt.Ride.LocalPos);
+                    break;
+                case "ride-trailer":
+                {
+                    NetObj car;
+                    if (rt.Objs.ById.TryGetValue(uint.Parse(p[2]), out car) && rt.Ride.Active) { rt.Ride.End(true); CheckExit("T25-exit-car", car); }
+                    if (!rt.Objs.ById.TryGetValue(uint.Parse(p[1]), out v) || !v.Alive) { Fail("T26-trailer-local", "trailer not bound"); return; }
+                    // stand in the middle of the deck: highest surface of the trailer itself
+                    var b = Ride.LocalBounds(v);
+                    Vector3 top = v.Tr.TransformPoint(new Vector3(b.center.x, b.max.y + 1f, b.center.z));
+                    Vector3 feet = v.Tr.TransformPoint(new Vector3(b.center.x, b.max.y, b.center.z)); float best = float.MinValue;
+                    foreach (var h in Physics.RaycastAll(top, Vector3.down, 5f))
+                        if (!h.collider.isTrigger && h.collider.transform.root == v.Go.transform && h.point.y > best) { best = h.point.y; feet = h.point; }
+                    rideStart[v.Id] = v.Tr.position;
+                    rt.Ride.StartStanding(v, feet);
+                    Line("T26 standing on " + v.Go.name + " local " + rt.Ride.LocalPos);
+                    break;
+                }
+                case "ride-check":
+                {
+                    string test = p[1];
+                    if (!rt.Objs.ById.TryGetValue(uint.Parse(p[2]), out v)) { Fail(test + "-local", "not bound"); return; }
+                    var veh = v;
+                    lateOnce = () => RideCheck(test, veh);
+                    break;
+                }
+                case "ride-end":
+                    if (p.Length > 2 && rt.Objs.ById.TryGetValue(uint.Parse(p[2]), out v) && rt.Ride.Active) { rt.Ride.End(true); CheckExit(p[1], v); }
+                    else { if (rt.Ride.Active) rt.Ride.End(true); Fail(p[1], "nothing to leave"); }
+                    MoveClientAway();
+                    break;
+            }
+        }
+
+        void RideCheck(string test, NetObj v)
+        {
+                {
+                    var pl = rt.Players.Local;
+                    float moved = rideStart.ContainsKey(v.Id) ? (v.Tr.position - rideStart[v.Id]).magnitude : 0f;
+                    float d;
+                    if (rt.Ride.Seated) d = (pl.Head.position - v.Tr.TransformPoint(Ride.SeatHeadLocal(v))).magnitude;
+                    else d = (pl.Player.transform.position - v.Tr.TransformPoint(rt.Ride.LocalPos)).magnitude;
+                    Check(test + "-local", rt.Ride.Vehicle == v && d < 0.15f && moved > 1f,
+                          "riding " + (rt.Ride.Vehicle != null ? rt.Ride.Vehicle.Go.name : "nothing") + ", off anchor " + d.ToString("F2") + " m, vehicle moved " + moved.ToString("F1") + " m here");
+                    Check(test + "-owner", v.Owner != rt.Net.LocalId && !v.PendingClaim, "owner=" + v.Owner + " me=" + rt.Net.LocalId);
+                    ShotView("ride_" + test + ".png");
+                }
         }
 
         string healKey, healVar; PlayMakerFSM healFsm;
         int ownedBeforeLeave;
+        uint initialMaxId; // host: highest id registered from the save (later ids are runtime objects)
         ulong firstClient; bool awayItemMoved; NetObj awayItem; float rejoinDeadline;
         readonly HashSet<PlayMakerFSM> firedFsms = new HashSet<PlayMakerFSM>();
 
@@ -1004,6 +1170,7 @@ namespace MSCCoop.Dev
                     break;
                 case "busy": busy.Add(uint.Parse(p[1])); break;
                 case "client-drive": ClientDriveTests(); break;
+                case "ride-seat": case "ride-trailer": case "ride-check": case "ride-end": OnRideDev(p); break;
                 case "req-global":
                 {
                     var gv = PlayMakerGlobals.Instance.Variables.FindFsmFloat(p[1]);

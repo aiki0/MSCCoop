@@ -12,7 +12,7 @@ namespace MSCCoop
     sealed class CoopRuntime : MonoBehaviour
     {
         public static CoopRuntime I;
-        public const string ModVersion = "0.4.0";
+        public const string ModVersion = "0.5.0";
 
         public Session Net;
         public ObjectSync Objs;
@@ -22,6 +22,7 @@ namespace MSCCoop
         public FsmVarSync FsmVars;
         public VehicleSync Vehicles;
         public NpcSync Npcs;
+        public Ride Ride;
         public Dev.DevTest Test;
         public string SettingsDir;
         public ClientPhase Phase;
@@ -56,6 +57,7 @@ namespace MSCCoop
             FsmVars = new FsmVarSync(Net, Objs, Fsms);
             Vehicles = new VehicleSync(Net, Objs);
             Npcs = new NpcSync(Net);
+            Ride = new Ride(Players.Local, Objs);
             FsmSync.Install();
             VehicleSync.Install();
 
@@ -93,6 +95,7 @@ namespace MSCCoop
 
             inGame = false; worldInitDone = false;
             lastHeld = lastVehicle = null;
+            Ride.Reset();
             Objs.Reset();
             Players.Clear();
             Fsms.Reset();
@@ -163,7 +166,9 @@ namespace MSCCoop
                         Objs.Update(held, vehicle);
                     });
                 }
-                Guard("players", () => Players.Update(Objs, vehicle));
+                Guard("ride", () => Ride.Update(vehicle, Net.Active && synced, ShowGui));
+                // a passenger is reported like a driver (head relative to the vehicle), but never claims it
+                Guard("players", () => Players.Update(Objs, Ride.Active ? Ride.Vehicle : vehicle));
             }
 
             if (Test != null) Guard("devtest", Test.Update);
@@ -437,10 +442,11 @@ namespace MSCCoop
         {
             if (InGame && Net.IsClient && Phase == ClientPhase.Playing) Guard("npcs-late", Npcs.LateUpdate);
             if (InGame) Guard("vehicles-late", Vehicles.LateUpdate);
+            if (InGame) Guard("ride-late", Ride.LateUpdate);
             if (Test != null) { Guard("devtest-late", Test.LateUpdate); Dev.BackgroundWindow.Guard(); }
         }
 
-        void OnGUI() { CoopGui.Draw(this); }
+        void OnGUI() { CoopGui.Draw(this); if (InGame) Ride.OnGUI(); }
 
         void OnApplicationQuit()
         {
