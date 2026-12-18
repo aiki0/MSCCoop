@@ -18,7 +18,7 @@ namespace MSCCoop.Dev
     {
         readonly CoopRuntime rt;
         readonly bool isHost;
-        readonly StringBuilder report = new StringBuilder();
+        readonly StringBuilder report = new StringBuilder(); // (factory appends a continued report)
         int pass, fail;
         int step;
         float stepAt;
@@ -37,9 +37,61 @@ namespace MSCCoop.Dev
             File.Delete(file); // one-shot: normal launches are never affected
             Log.Info("DEVTEST mode: " + mode);
             var t = new DevTest(rt, mode == "host");
+            if (mode == "client-rejoin")
+            {
+                // MSCLoader restarts the game when a session returns to the main menu: carry on here
+                string part = Path.Combine(rt.SettingsDir, "devtest_part1.txt");
+                if (File.Exists(part))
+                {
+                    foreach (var line in File.ReadAllLines(part))
+                    {
+                        t.report.AppendLine(line);
+                        if (line.StartsWith("PASS ")) t.pass++;
+                        else if (line.StartsWith("FAIL ")) t.fail++;
+                    }
+                    File.Delete(part);
+                }
+                t.step = 10;
+            }
+            Application.runInBackground = true; // test windows are minimized / unfocused
+            BlockCursorLock();
             t.Line("DEVTEST " + mode + " " + DateTime.Now.ToString("o"));
             t.stepAt = Now + 4f;
             return t;
+        }
+
+        /// <summary>
+        /// The game locks the cursor every frame; for a minimized test window Unity then warps the
+        /// developer's mouse to the screen corner. Test instances must never touch the cursor.
+        /// </summary>
+        static void BlockCursorLock()
+        {
+            var h = Harmony.HarmonyInstance.Create("msccoop.devtest.cursor");
+            var skip = new Harmony.HarmonyMethod(typeof(DevTest).GetMethod("SkipCall", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic));
+            foreach (var target in new[] { typeof(Screen).GetProperty("lockCursor"), typeof(Cursor).GetProperty("lockState") })
+            {
+                try { h.Patch(target.GetSetMethod(), skip, null, null); Log.Info("devtest: blocked " + target.DeclaringType.Name + "." + target.Name); }
+                catch (Exception e) { Log.Dbg("devtest: cannot block " + target.DeclaringType.Name + "." + target.Name + " (engine call): " + e.Message); }
+            }
+            BlockCursorActions(h);
+        }
+
+        static bool SkipCall() { return false; }
+
+        /// <summary>PlayMaker cursor actions: skip the cursor change but finish the action so the FSM carries on.</summary>
+        static bool SkipCursorAction(HutongGames.PlayMaker.FsmStateAction __instance) { __instance.Finish(); return false; }
+
+        static void BlockCursorActions(Harmony.HarmonyInstance h)
+        {
+            var prefix = new Harmony.HarmonyMethod(typeof(DevTest).GetMethod("SkipCursorAction", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic));
+            foreach (var typeName in new[] { "HutongGames.PlayMaker.Actions.SetCursorMode", "MSCLoader.SetMouseCursorFix" })
+            {
+                Type t = null;
+                foreach (var a in AppDomain.CurrentDomain.GetAssemblies()) { t = a.GetType(typeName); if (t != null) break; }
+                if (t == null) { Log.Warn("devtest: cursor action type not found: " + typeName); continue; }
+                try { h.Patch(t.GetMethod("OnEnter"), prefix, null, null); Log.Info("devtest: blocked " + typeName + ".OnEnter"); }
+                catch (Exception e) { Log.Warn("devtest: cannot block " + typeName + ": " + e.Message); }
+            }
         }
 
         void Line(string s) { report.AppendLine(s); Log.Info("[devtest] " + s); }
@@ -56,8 +108,28 @@ namespace MSCCoop.Dev
 
         // ============================================================ main loop
 
+        Action holdPose;
+        readonly List<Func<bool>> frames = new List<Func<bool>>(); // per-frame drivers, false = done
+        void EveryFrame(float seconds, Action a)
+        {
+            float until = Now + seconds;
+            frames.Add(() => { if (Now > until) return false; a(); return true; });
+        }
+        readonly HashSet<uint> busy = new HashSet<uint>();
+        /// <summary>Re-applied every LateUpdate so the avatar's own animation can't override a test pose.</summary>
+        public void LateUpdate()
+        {
+            if (holdPose != null) holdPose();
+        }
+
         public void Update()
         {
+            for (int i = frames.Count - 1; i >= 0; i--)
+            {
+                bool keep;
+                try { keep = frames[i](); } catch (Exception e) { Fail("frame-driver", e.Message); keep = false; }
+                if (!keep) frames.RemoveAt(i);
+            }
             if (finished) return;
             for (int i = scheduled.Count - 1; i >= 0; i--)
             {
@@ -90,19 +162,52 @@ namespace MSCCoop.Dev
                     break;
                 case 3:
                     foreach (var p in rt.Net.Peers.Values)
-                        if (p.Ready) { Line("client ready: " + p.Name); step = 4; stepAt = Now + 10f; return; }
+                        if (p.Ready) { Line("client ready: " + p.Name); firstClient = p.Id.m_SteamID; step = 4; stepAt = Now + 10f; return; }
                     if (Now >= clientDeadline) { Fail("client-join", "no client within 300 s"); Finish(); }
                     break;
                 case 4:
                     HostNetTests();
-                    step = 5; stepAt = Now + 45f;
+                    step = 5; stepAt = Now + 96f;
                     break;
                 case 5:
+                    // US-005: client leaves and joins again; meanwhile the world changes
+                    ownedBeforeLeave = 0;
+                    foreach (var o in rt.Objs.ById.Values) if (o.Owner == firstClient) ownedBeforeLeave++;
+                    Line("asking client to rejoin (client owns " + ownedBeforeLeave + " objects)");
+                    SendDev("rejoin");
+                    step = 6; stepAt = Now + 6f; clientDeadline = Now + 300f;
+                    break;
+                case 6:
+                {
+                    if (!awayItemMoved)
+                    {
+                        awayItemMoved = true;
+                        int owned = 0;
+                        foreach (var o in rt.Objs.ById.Values) if (o.Owner == firstClient) owned++;
+                        Check("T23-reclaimed", ownedBeforeLeave > 0 && owned == 0 && !rt.Net.Peers.ContainsKey(firstClient),
+                              "owned before leaving " + ownedBeforeLeave + ", still owned by the gone client " + owned);
+                        awayItem = PickRestingItem(null);
+                        if (awayItem != null) { awayItem.Tr.position += new Vector3(0.7f, 1.2f, 0.4f); awayItem.Rb.WakeUp(); Line("T22 moved " + awayItem.Go.name + " while client away"); }
+                    }
+                    foreach (var p in rt.Net.Peers.Values)
+                        if (p.Ready && p.Id.m_SteamID != firstClient) { Line("client rejoined: " + p.Name); step = 7; stepAt = Now + 12f; return; }
+                    if (Now >= clientDeadline) { Fail("T22-rejoin", "client did not rejoin within 300 s"); step = 8; }
+                    stepAt = Now + 1f;
+                    break;
+                }
+                case 7:
+                    if (awayItem != null && awayItem.Alive)
+                        SendDev("expect-pos\t" + awayItem.Id + "\t" + V(awayItem.Tr.position) + "\tT22-world-after-rejoin");
+                    else Fail("T22-world-after-rejoin", "no item moved");
+                    step = 8; stepAt = Now + 6f;
+                    break;
+                case 8:
                     SendDev("done");
                     Line("FSM stats: sent " + rt.Fsms.Sent + " applied " + rt.Fsms.Applied + " fallback " + rt.Fsms.Fallbacks + " missing " + rt.Fsms.Missing);
                     Line("Obj stats: corrections " + rt.Objs.Corrections + " resyncReq " + rt.Objs.ResyncRequests + " rejected " + rt.Objs.RejectedPackets);
                     // nobody touched anything except the scripted test: background clocks must not leak
-                    Check("no-spurious-fsm", rt.Fsms.Sent <= 3, "sent=" + rt.Fsms.Sent);
+                    Check("no-spurious-fsm", rt.Fsms.Sent <= 9, "sent=" + rt.Fsms.Sent);
+                    Check("T17-no-reject-storm", rt.Objs.RejectedPackets < 20, "rejected=" + rt.Objs.RejectedPackets);
                     Finish();
                     break;
             }
@@ -125,16 +230,34 @@ namespace MSCCoop.Dev
                     break;
                 case 2:
                     SelfTests();
-                    Check("bind-unresolved", rt.Objs.Unresolved == 0, "unresolved=" + rt.Objs.Unresolved + " bound=" + rt.Objs.ById.Count);
+                    Check("bind-unresolved", rt.Objs.UnresolvedNonAi == 0, "unresolved=" + rt.Objs.UnresolvedNonAi + " (ai " + (rt.Objs.Unresolved - rt.Objs.UnresolvedNonAi) + ") bound=" + rt.Objs.ById.Count);
                     step = 3; stepAt = Now + 8f;
                     break;
                 case 3:
+                    MoveClientAway();
                     ClientNetTests();
                     step = 4; stepAt = Now + 150f;
                     break;
                 case 4:
                     Fail("done", "host never finished");
                     Finish();
+                    break;
+                case 10:
+                    if (Application.loadedLevelName == "MainMenu" && !rt.Net.Active)
+                    {
+                        // same process continued: the restart marker is not needed
+                        try { File.Delete(Path.Combine(rt.SettingsDir, "devtest.txt")); File.Delete(Path.Combine(rt.SettingsDir, "devtest_part1.txt")); } catch { }
+                        Line("rejoining");
+                        rt.Net.JoinLoopback();
+                        step = 11; stepAt = Now + 10f; rejoinDeadline = Now + 300f;
+                    }
+                    else stepAt = Now + 1f;
+                    break;
+                case 11:
+                    if (rt.Phase == ClientPhase.Playing) { Pass("T22-rejoin", "playing again, bound " + rt.Objs.ById.Count); step = 4; stepAt = Now + 200f; return; }
+                    if (!rt.Net.Active) { Line("retry rejoin (" + rt.Net.Status + ")"); rt.Net.JoinLoopback(); }
+                    if (Now > rejoinDeadline) { Fail("T22-rejoin", "never reached Playing again"); Finish(); return; }
+                    stepAt = Now + 10f;
                     break;
             }
         }
@@ -171,9 +294,13 @@ namespace MSCCoop.Dev
             var vnames = new List<string>();
             foreach (var o in rt.Objs.ById.Values)
             {
-                if (o.Kind == ObjKind.Vehicle) { vehicles++; vnames.Add(o.Go.name); } else items++;
+                if (o.Kind == ObjKind.Vehicle) { vehicles++; vnames.Add(o.Go.name); } else if (o.Kind == ObjKind.Item) items++;
             }
             Check("objects", items > 20 && vehicles > 0, "items=" + items + " vehicles=" + vehicles);
+            var kinds = new Dictionary<ObjKind, int>();
+            foreach (var o in rt.Objs.ById.Values) { int c; kinds.TryGetValue(o.Kind, out c); kinds[o.Kind] = c + 1; }
+            var ks = new List<string>(); foreach (var kv in kinds) ks.Add(kv.Key + "=" + kv.Value);
+            Line("INFO object kinds: " + string.Join(" ", ks.ToArray()));
             Line("INFO vehicles: " + string.Join(", ", vnames.ToArray()));
 
             if (isHost)
@@ -265,6 +392,7 @@ namespace MSCCoop.Dev
                 a.Tr.position += Vector3.up * 1.5f;
                 a.Rb.WakeUp();
                 Line("T1 lifted " + a.Go.name + " id " + a.Id);
+                SendDev("busy\t" + a.Id); // client must not pick the same item for T2/T3
                 After(8f, () => SendDev("expect-pos\t" + a.Id + "\t" + V(a.Tr.position) + "\tT1-host-item"));
             }
             else Fail("T1", "no resting item");
@@ -287,6 +415,458 @@ namespace MSCCoop.Dev
 
             // T4: replicate a real FSM transition (prefer a door)
             After(6f, HostFsmTest);
+
+            // T7: detach a car part and install it again via its own Removal / Assembly FSMs
+            After(14f, HostPartTest);
+
+            // T8: host spawns an object the client's world doesn't create by itself
+            After(34f, HostSpawnTest);
+
+            // T9: continuous FSM state (car + world) follows its authority
+            After(38f, HostVarTest);
+
+            // T10: engine of a car driven by someone else
+            After(42f, HostVehicleTest);
+
+            // T11: host walks; avatar must follow and play its walk cycle
+            After(48f, HostWalkTest);
+
+            // T12: host "drives" the SATSUMA (pushes it); pose + wheel spin must match
+            After(55f, HostDriveTest);
+
+            // T13 / T14: AI traffic and NPC people follow the host
+            After(68f, HostWorldFollowTest);
+
+            // T15: silent FSM desync on the client is detected and healed
+            After(72f, HostHealTest);
+
+            // T19: real interaction transitions on the SATSUMA (door, ignition / lights)
+            After(74f, HostInteractionTests);
+
+            // T17/T18/T20/T21: client drives, owns state, interacts, tampers with a global
+            After(76f, () => SendDev("client-drive"));
+        }
+
+        string healKey, healVar; PlayMakerFSM healFsm;
+        int ownedBeforeLeave;
+        ulong firstClient; bool awayItemMoved; NetObj awayItem; float rejoinDeadline;
+        readonly HashSet<PlayMakerFSM> firedFsms = new HashSet<PlayMakerFSM>();
+
+        NetObj Satsuma()
+        {
+            foreach (var o in rt.Objs.ById.Values) if (o.Kind == ObjKind.Vehicle && o.Alive && o.Go.name.StartsWith("SATSUMA")) return o;
+            return null;
+        }
+
+        /// <summary>Fire a real player-interaction transition (same path as input) on a matching FSM; the peer must end in the same state.</summary>
+        void FireInteraction(string test, Func<PlayMakerFSM, bool> where)
+        {
+            PlayMakerFSM chosen = null; FsmTransition tr = null; string clickFrom = null;
+            foreach (bool idleClickOnly in new[] { true, false })
+            {
+            if (chosen != null) break;
+            foreach (var pm in UnityEngine.Object.FindObjectsOfType<PlayMakerFSM>())
+            {
+                if (idleClickOnly && !FsmSync.IsClickState(pm.Fsm.ActiveState)) continue;
+                if (firedFsms.Contains(pm) || FsmSync.ExcludedRoots.Contains(pm.transform.root.name) || !where(pm)) continue;
+                if (pm.FsmName == "Removal" || pm.FsmName == "Assembly" || pm.FsmName == "Screw") continue; // not a switch: would take the car apart
+                var st = pm.Fsm.ActiveState;
+                if (st == null) continue;
+                // like a player: if the FSM first waits for the mouse to point at it ("Wait player"),
+                // hover locally (not replicated, raycasts never are) to reach the click state
+                FsmState inputState = null;
+                var queue = new List<FsmState> { st };
+                for (int qi = 0; qi < queue.Count && qi < 12 && inputState == null; qi++)
+                {
+                    if (IsClickState(queue[qi])) { inputState = queue[qi]; break; }
+                    foreach (var t in queue[qi].Transitions)
+                    {
+                        var to = t != null ? pm.Fsm.GetState(t.ToState) : null;
+                        if (to != null && !queue.Contains(to)) queue.Add(to);
+                    }
+                }
+                if (inputState == null) continue;
+                // the event the click action sends (e.g. GetMouseButtonDown.sendEvent) is the press
+                var clickEvents = new List<string>();
+                foreach (var act in inputState.Actions)
+                {
+                    if (act == null) continue;
+                    foreach (var f in act.GetType().GetFields())
+                        if (f.FieldType == typeof(FsmEvent)) { var ev = f.GetValue(act) as FsmEvent; if (ev != null) clickEvents.Add(ev.Name); }
+                }
+                foreach (var t in inputState.Transitions)
+                {
+                    if (t != null && t.FsmEvent != null && clickEvents.Contains(t.EventName) && t.ToState != inputState.Name &&
+                        pm.Fsm.GetState(t.ToState) != null && t.EventName.IndexOf("MOUSE", StringComparison.OrdinalIgnoreCase) < 0)
+                    { chosen = pm; tr = t; break; }
+                }
+                if (chosen != null) { clickFrom = inputState.Name; break; }
+                foreach (var t in inputState.Transitions)
+                {
+                    if (t == null || t.FsmEvent == null || t.EventName == "FINISHED" || pm.Fsm.GetState(t.ToState) == null) continue;
+                    if (t.EventName.IndexOf("MOUSE", StringComparison.OrdinalIgnoreCase) >= 0 && t.EventName.IndexOf("DOWN", StringComparison.OrdinalIgnoreCase) < 0 &&
+                        t.EventName.IndexOf("UP", StringComparison.OrdinalIgnoreCase) < 0) continue; // hover enter/exit, not a press
+                    chosen = pm; tr = t; break;
+                }
+                if (chosen != null) { clickFrom = inputState.Name; break; }
+            }
+            }
+            if (chosen == null)
+            {
+                Line("INFO " + test + ": no matching interactive FSM");
+                int shown = 0;
+                foreach (var pm in UnityEngine.Object.FindObjectsOfType<PlayMakerFSM>())
+                {
+                    if (!where(pm) || shown++ >= 2) continue;
+                    var sb = new StringBuilder("  candidate " + ObjectSync.PathOf(pm.transform) + " <" + pm.FsmName + "> active=" + pm.ActiveStateName + ":");
+                    foreach (var st in pm.FsmStates)
+                    {
+                        sb.Append(" [").Append(st.Name).Append(':');
+                        try { foreach (var a in st.Actions) sb.Append(a.GetType().Name).Append(','); } catch (Exception e) { sb.Append("ERR ").Append(e.GetType().Name); }
+                        sb.Append(']');
+                    }
+                    Line(sb.ToString());
+                }
+                return;
+            }
+            firedFsms.Add(chosen);
+            string key = rt.Fsms.AddressKey(chosen);
+            Line(test + " click " + ObjectSync.PathOf(chosen.transform) + " <" + chosen.FsmName + "> " + clickFrom + " --" + tr.EventName + "--> " + tr.ToState +
+                 " (was " + chosen.ActiveStateName + ")");
+            // real path: be in the click state and press (input edge) -> DoTransition hook -> CausedByLocalInput -> send
+            int sentBefore = rt.Fsms.Sent;
+            if (chosen.ActiveStateName != clickFrom) FsmSync.ForceState(chosen.Fsm, clickFrom);
+            if (chosen.ActiveStateName == clickFrom)
+            {
+                FsmSync.ForceInputEdge = true;
+                try { chosen.Fsm.Event(tr.FsmEvent); }
+                finally { FsmSync.ForceInputEdge = false; }
+            }
+            bool realPath = rt.Fsms.Sent > sentBefore;
+            if (!realPath)
+            {
+                Line(test + " click state left on entry (" + chosen.ActiveStateName + "): replaying via TestFireAs");
+                rt.Fsms.TestFireAs(chosen, clickFrom, tr.EventName, tr.ToState);
+            }
+            if (realPath) Pass(test + "-real-filter", "sent by the input filter");
+            else Line("INFO " + test + ": no idle click state on matching FSMs, replayed (receiver path still verified)");
+            After(5f, () => SendDev("expect-fsm\t" + key + "\t" + chosen.ActiveStateName + "\t" + test));
+        }
+
+        /// <summary>A state that reacts to a button / key press (not just the mouse hovering over something).</summary>
+        static bool IsClickState(FsmState st)
+        {
+            try
+            {
+                foreach (var a in st.Actions)
+                {
+                    if (a == null) continue;
+                    string n = a.GetType().Name;
+                    if (n.StartsWith("GetMouseButton") || n.StartsWith("GetButton") || n.StartsWith("GetKey") || n.StartsWith("CInputGet")) return true;
+                }
+            }
+            catch (Exception) { }
+            return false;
+        }
+
+        static bool OnSatsuma(PlayMakerFSM pm) { return pm.transform.root.name.StartsWith("SATSUMA"); }
+        static bool IsCar(PlayMakerFSM pm) { return pm.transform.root.GetComponent("CarDynamics") != null; }
+        static bool PathHas(PlayMakerFSM pm, params string[] keys)
+        {
+            string n = (ObjectSync.PathOf(pm.transform) + " " + pm.FsmName).ToLowerInvariant();
+            foreach (var k in keys) if (n.Contains(k)) return true;
+            return false;
+        }
+        static bool NameHas(PlayMakerFSM pm, params string[] keys)
+        {
+            string n = (pm.gameObject.name + " " + pm.FsmName).ToLowerInvariant();
+            foreach (var k in keys) if (n.Contains(k)) return true;
+            return false;
+        }
+
+        /// <summary>US-002/003/004 client side: drive the SATSUMA, own its state, interact, tamper with a global.</summary>
+        void ClientDriveTests()
+        {
+            var sat = Satsuma();
+            if (sat == null) { Fail("T17", "no SATSUMA here"); return; }
+            rt.Objs.ForceLocked.Add(sat.Id);
+            rt.Objs.Claim(sat, true);
+            Line("T17 client claims SATSUMA " + sat.Id);
+            After(1.5f, () =>
+            {
+                Check("T17-claim", sat.Owner == rt.Net.LocalId && sat.Locked, "owner=" + sat.Owner + " locked=" + sat.Locked);
+                var rb = sat.Rb; Vector3 dir = -sat.Tr.forward;
+                var vc = rt.Vehicles.Get(sat.Id);
+                if (vc != null)
+                {
+                    // as if a driver sat in: the game only simulates wheels of an occupied / nearby car
+                    foreach (var wh in vc.Wheels) if (wh != null) wh.enabled = true;
+                    if (vc.Dt != null) vc.Dt.enabled = true;
+                }
+                EveryFrame(3f, () => { var v = rb.velocity; Vector3 f = dir * 4f; rb.velocity = new Vector3(f.x, v.y, f.z); rb.WakeUp(); });
+                After(1.8f, () => SendDev("expect-wheels@" + sat.Id + "@" + AvgWheelSpin(rt.Vehicles.Get(sat.Id)).ToString("R") + "@T17-host-wheel-spin"));
+
+                // T18: we own the car now, so our change to its FSM state is authoritative
+                ClientAuthorityTest();
+
+                After(6f, () => { rt.Objs.ForceLocked.Remove(sat.Id); rt.Objs.ReleaseLock(sat); Line("T17 released SATSUMA"); });
+                After(13f, () => SendDev("expect-pos\t" + sat.Id + "\t" + V(sat.Tr.position) + "\tT17-client-car-pose"));
+            });
+
+            // T23 prep: keep holding an item (locked) until we leave the session
+            var keep = PickRestingItem(new HashSet<uint>(busy));
+            if (keep != null) { rt.Objs.ForceLocked.Add(keep.Id); rt.Objs.Claim(keep, true); Line("T23 holding " + keep.Go.name + " id " + keep.Id); }
+
+            // T20: client-side interaction reaches the host
+            FireInteraction("T20-client-interaction", pm => OnSatsuma(pm) && NameHas(pm, "hood", "door", "light", "wiper", "radio"));
+
+            // T21: a local change to a shared global must snap back to the host's value
+            var g = PlayMakerGlobals.Instance.Variables.FindFsmFloat("HouseElectricityKWH");
+            if (g != null)
+            {
+                g.Value += 500f;
+                Line("T21 tampered HouseElectricityKWH locally");
+                After(3f, () => SendDev("req-global@HouseElectricityKWH@T21-global-heal"));
+            }
+        }
+
+        /// <summary>
+        /// T18: write 1234.5 into SATSUMA FSM floats the game leaves alone (verified 1 s later on this
+        /// machine), then the host must hold exactly 1234.5: only the owner's sync can put it there.
+        /// </summary>
+        void ClientAuthorityTest()
+        {
+            var cands = new List<KeyValuePair<PlayMakerFSM, FsmFloat>>();
+            foreach (var pm in UnityEngine.Object.FindObjectsOfType<PlayMakerFSM>())
+            {
+                if (!OnSatsuma(pm) || pm.FsmName == "Removal" || pm.FsmName == "Assembly") continue;
+                foreach (var f in pm.FsmVariables.FloatVariables)
+                {
+                    string n = f.Name.ToLowerInvariant();
+                    if (n.Contains("time") || n.Contains("rpm") || n.Contains("speed") || n.Contains("wear") || n.Contains("temp")) continue;
+                    cands.Add(new KeyValuePair<PlayMakerFSM, FsmFloat>(pm, f));
+                    if (cands.Count >= 12) break;
+                }
+                if (cands.Count >= 12) break;
+            }
+            if (cands.Count == 0) { Fail("T18-client-authority", "no SATSUMA FSM float"); return; }
+            foreach (var c in cands) c.Value.Value = 1234.5f;
+            After(1f, () =>
+            {
+                foreach (var c in cands)
+                {
+                    if (c.Value.Value != 1234.5f) continue; // the game rewrote this one
+                    var pm = c.Key; string vn = c.Value.Name;
+                    Line("T18 " + ObjectSync.PathOf(pm.transform) + " <" + pm.FsmName + "> " + vn + " keeps 1234.5 here");
+                    string key = rt.Fsms.AddressKey(pm);
+                    After(4f, () => SendDev("expect-var\t" + key + "\t" + vn + "\t1234.5\tT18-client-authority"));
+                    return;
+                }
+                Fail("T18-client-authority", "every candidate float was rewritten by the game (" + cands.Count + ")");
+            });
+        }
+
+        void HostInteractionTests()
+        {
+            // this save's SATSUMA has no doors installed: any car's door / hood (incl. the hood lock) counts
+            FireInteraction("T19-door", pm => IsCar(pm) && PathHas(pm, "door", "hood", "bootlid", "trunk"));
+            FireInteraction("T19-ignition-or-lights", pm => OnSatsuma(pm) && NameHas(pm, "ignition", "key", "light", "starter"));
+        }
+
+        /// <summary>T15: the client silently corrupts a host-owned FSM value; the FSM digest must heal it.</summary>
+        void HostHealTest()
+        {
+            if (healKey == null) { Fail("T15-fsm-heal", "no world FSM from T9"); return; }
+            Line("T15 asking client to corrupt " + healVar);
+            SendDev("corrupt-var@" + healKey.Replace('\t', '@') + "@" + healVar);
+            After(15f, () =>
+            {
+                var fv = healFsm.FsmVariables.FindFsmFloat(healVar);
+                SendDev("expect-var\t" + healKey + "\t" + healVar + "\t" + fv.Value.ToString("R") + "\tT15-fsm-heal");
+            });
+        }
+
+        void HostWalkTest()
+        {
+            var pl = rt.Players.Local.Player;
+            if (pl == null) { Fail("T11", "no PLAYER"); return; }
+            var tr = pl.transform;
+            Vector3 start = tr.position, dir = Vector3.ProjectOnPlane(rt.Players.Local.Head.forward, Vector3.up).normalized;
+            float t0 = Now;
+            Line("T11 walking 5 m");
+            EveryFrame(3.6f, () => { tr.position = start + dir * Mathf.Min(5f, (Now - t0) * 1.4f); });
+            After(2f, () => SendDev("expect-walking"));
+            After(5.5f, () => SendDev("expect-avatar@" + V(rt.Players.Local.Head.position) + "@T11-avatar-end"));
+        }
+
+        static float AvgWheelSpin(VehicleSync.Car c)
+        {
+            if (c == null || c.Wheels.Length == 0) return 0;
+            float sum = 0; foreach (var w in c.Wheels) if (w != null) sum += Mathf.Abs(w.angularVelocity);
+            return sum / c.Wheels.Length;
+        }
+
+        void HostDriveTest()
+        {
+            NetObj sat = null;
+            foreach (var o in rt.Objs.ById.Values) if (o.Kind == ObjKind.Vehicle && o.Go.name.StartsWith("SATSUMA")) sat = o;
+            if (sat == null || sat.Rb == null) { Fail("T12", "no SATSUMA"); return; }
+            var car = rt.Vehicles.Get(sat.Id);
+            var rb = sat.Rb;
+            Vector3 dir = sat.Tr.forward;
+            Line("T12 pushing SATSUMA at 4 m/s for 3 s");
+            EveryFrame(3f, () => { var v = rb.velocity; Vector3 f = dir * 4f; rb.velocity = new Vector3(f.x, v.y, f.z); rb.WakeUp(); });
+            After(1.8f, () =>
+            {
+                float spin = AvgWheelSpin(car);
+                Line("T12 host wheel spin " + spin.ToString("F2") + " rad/s, moving=" + sat.IsMovingLocally());
+                SendDev("expect-wheels@" + sat.Id + "@" + spin.ToString("R"));
+            });
+            After(10f, () => SendDev("expect-pos@" + sat.Id + "@" + V(sat.Tr.position) + "@T12-car-pose"));
+        }
+
+        void HostWorldFollowTest()
+        {
+            var sb = new StringBuilder("expect-ai");
+            int n = 0;
+            foreach (var o in rt.Objs.ById.Values)
+            {
+                if (o.Kind != ObjKind.Ai || !o.Alive || !o.Go.activeInHierarchy) continue;
+                sb.Append("@").Append(o.Id).Append("@").Append(V(o.Tr.position));
+                if (++n >= 6) break;
+            }
+            Line("T13 checking " + n + " AI cars");
+            if (n > 0) SendDev(sb.ToString()); else Line("INFO T13 no active AI car on host");
+
+            string path; var npc = rt.Npcs.FindMoving(out path);
+            if (npc == null) { Line("INFO T14 no NPC tracked (tracked=" + rt.Npcs.Tracked + ")"); return; }
+            Line("T14 checking NPC " + path + " (tracked " + rt.Npcs.Tracked + ")");
+            SendDev("expect-npc@" + path + "@" + V(npc.position) + "@" + npc.gameObject.activeInHierarchy);
+        }
+
+        PlayMakerFSM PickVarFsm(Func<PlayMakerFSM, bool> where, out string varName)
+        {
+            varName = null;
+            PlayMakerFSM best = null; int bestScore = -1;
+            foreach (var pm in UnityEngine.Object.FindObjectsOfType<PlayMakerFSM>())
+            {
+                if (!where(pm) || FsmSync.IsInputState(pm.Fsm.ActiveState)) continue;
+                foreach (var f in pm.FsmVariables.FloatVariables)
+                {
+                    int score = 0;
+                    string n = f.Name.ToLowerInvariant();
+                    if (n.Contains("wear") || n.Contains("level") || n.Contains("fuel") || n.Contains("oil")) score += 2;
+                    if (n.Contains("timer") || n.Contains("rpm") || n.Contains("speed") || n.Contains("time")) score -= 5;
+                    if (score > bestScore) { bestScore = score; best = pm; varName = f.Name; }
+                }
+            }
+            return best;
+        }
+
+        void HostVarTest()
+        {
+            string carVar, worldVar;
+            var car = PickVarFsm(pm => pm.transform.root.name.StartsWith("SATSUMA") && !FsmVarSync.IsPerMachine(pm), out carVar);
+            var world = PickVarFsm(pm => pm.transform.root.name == "YARD" && !FsmVarSync.IsPerMachine(pm), out worldVar);
+            foreach (var pair in new[] { new KeyValuePair<PlayMakerFSM, string>(car, carVar), new KeyValuePair<PlayMakerFSM, string>(world, worldVar) })
+            {
+                var pm = pair.Key; string name = pair.Value;
+                string test = pm == car ? "T9-car-var" : "T9-world-var";
+                if (pm == null) { Fail(test, "no FSM with a float var"); continue; }
+                var fv = pm.FsmVariables.FindFsmFloat(name);
+                fv.Value = 4321.5f;
+                Line(test + " set " + ObjectSync.PathOf(pm.transform) + " <" + pm.FsmName + "> " + name);
+                string key = rt.Fsms.AddressKey(pm);
+                if (pm == world) { healKey = key; healVar = name; healFsm = pm; }
+                After(6f, () => SendDev("expect-var\t" + key + "\t" + name + "\t" + fv.Value.ToString("R") + "\t" + test));
+            }
+            After(6.5f, () => Line("FSM vars: tracked " + rt.FsmVars.VarsTracked + " sent " + rt.FsmVars.ValuesSent + " bytes " + rt.FsmVars.BytesSent));
+        }
+
+        void HostVehicleTest()
+        {
+            NetObj sat = null;
+            foreach (var o in rt.Objs.ById.Values) if (o.Kind == ObjKind.Vehicle && o.Go.name.StartsWith("SATSUMA")) sat = o;
+            var car = sat != null ? rt.Vehicles.Get(sat.Id) : null;
+            Check("vehicle-hooks", VehicleSync.HookInstalled, VehicleSync.HookError);
+            if (car == null || car.Dt == null) { Fail("T10", "SATSUMA drivetrain not found"); return; }
+            car.TestRpm = 2500f;
+            Line("T10 reporting SATSUMA rpm 2500 (id " + sat.Id + ")");
+            After(5f, () => SendDev("expect-rpm	" + sat.Id + "	2500"));
+            After(8f, () => car.TestRpm = -1f);
+        }
+
+        static string ParentPath(Transform t) { return t.parent != null ? ObjectSync.PathOf(t.parent) : ""; }
+
+        void HostPartTest()
+        {
+            PlayMakerFSM removal = null, assembly = null; int bestScore = -1;
+            foreach (var pm in UnityEngine.Object.FindObjectsOfType<PlayMakerFSM>())
+            {
+                if (pm.FsmName != "Removal" || pm.transform.parent == null) continue;
+                if (!pm.transform.root.name.StartsWith("SATSUMA")) continue;
+                if (pm.Fsm.GetState("Remove part") == null) continue;
+                var trig = pm.FsmVariables.FindFsmGameObject("Trigger");
+                if (trig == null || trig.Value == null) continue;
+                PlayMakerFSM asm = null;
+                foreach (var c in trig.Value.GetComponents<PlayMakerFSM>())
+                    if (c.FsmName == "Assembly" && c.Fsm.GetState("Assemble") != null) asm = c;
+                if (asm == null) continue;
+                // simple body part, nothing installed on top of it
+                int score = pm.GetComponentsInChildren<PlayMakerFSM>(true).Length < 12 ? 1 : 0;
+                if (pm.gameObject.name.StartsWith("bumper rear")) score += 2;
+                if (score > bestScore) { bestScore = score; removal = pm; assembly = asm; }
+            }
+            if (removal == null) { Fail("T7", "no removable SATSUMA part with Assembly trigger"); return; }
+
+            var part = removal.gameObject;
+            string origParent = ParentPath(part.transform);
+            Vector3 origLocal = part.transform.localPosition;
+            Line("T7 detaching " + ObjectSync.PathOf(part.transform) + " (trigger " + assembly.gameObject.name + ")");
+            rt.Fsms.TestSwitch(removal, "Remove part");
+
+            After(10f, () =>
+            {
+                var o = rt.Objs.Find(part);
+                var rb = part.GetComponent<Rigidbody>();
+                Line("T7 host after detach: parent='" + ParentPath(part.transform) + "' tag=" + part.tag +
+                     " rb=" + (rb != null ? (rb.isKinematic ? "kinematic" : "dynamic") : "none") + " id=" + (o != null ? o.Id.ToString() : "-"));
+                Check("T7-host-detached", part.transform.parent == null && o != null, "registered=" + (o != null));
+                if (o == null) return;
+                SendDev("expect-detached\t" + o.Id + "\t" + V(part.transform.position));
+
+                After(3f, () =>
+                {
+                    var pv = assembly.FsmVariables.FindFsmGameObject("Part");
+                    if (pv != null && pv.Value != part) Line("T7 note: Assembly.Part = " + (pv.Value != null ? pv.Value.name : "null"));
+                    rt.Fsms.TestSwitch(assembly, "Assemble");
+                    After(6f, () =>
+                    {
+                        var rb2 = part.GetComponent<Rigidbody>();
+                        string kin = rb2 != null ? (rb2.isKinematic ? "kinematic" : "dynamic") : "none";
+                        string p = ParentPath(part.transform);
+                        Check("T7-host-reattached", p == origParent,
+                              "parent='" + p + "' tag=" + part.tag + " rb=" + kin + " local shift " +
+                              (part.transform.localPosition - origLocal).magnitude.ToString("F3"));
+                        SendDev("expect-attached\t" + o.Id + "\t" + p + "\t" + V(part.transform.localPosition) + "\t" + kin);
+                    });
+                });
+            });
+        }
+
+        void HostSpawnTest()
+        {
+            var tpl = PickRestingItem(null);
+            if (tpl == null) { Fail("T8", "no template item"); return; }
+            var go = (GameObject)UnityEngine.Object.Instantiate(tpl.Go, tpl.Tr.position + new Vector3(0.6f, 1.2f, 0f), tpl.Tr.rotation);
+            go.name = tpl.Go.name;
+            Line("T8 spawned copy of " + tpl.Go.name);
+            After(14f, () =>
+            {
+                var o = rt.Objs.Find(go);
+                if (o == null) { Fail("T8-spawn", "host never registered the spawn"); return; }
+                SendDev("expect-pos\t" + o.Id + "\t" + V(go.transform.position) + "\tT8-spawn");
+            });
         }
 
         void HostFsmTest()
@@ -318,9 +898,20 @@ namespace MSCCoop.Dev
             After(5f, () => SendDev("expect-fsm\t" + key + "\t" + chosen.ActiveStateName));
         }
 
+        void MoveClientAway()
+        {
+            var pl = rt.Players.Local.Player;
+            if (pl == null) return;
+            Vector3 from = pl.transform.position, to = from + new Vector3(150f, 0f, 0f);
+            RaycastHit hit;
+            if (Physics.Raycast(to + Vector3.up * 400f, Vector3.down, out hit, 1000f)) to = hit.point + Vector3.up * 1.2f;
+            pl.transform.position = to;
+            Line("INFO client player moved 150 m away from the host: " + from + " -> " + to);
+        }
+
         void ClientNetTests()
         {
-            var avoid = new HashSet<uint>();
+            var avoid = new HashSet<uint>(busy);
             // T2: client throws an item; host must agree where it lands (ownership claim path)
             var b = PickRestingItem(avoid);
             if (b != null)
@@ -355,16 +946,179 @@ namespace MSCCoop.Dev
             else Fail("T3", "no second resting item");
         }
 
+        /// <summary>Render the remote avatar from a temporary camera to a PNG in the settings folder.</summary>
+        void Shot(RemotePlayer rp, string file, Vector3 localDir)
+        {
+            GameObject camGo = null; RenderTexture rtex = null;
+            try
+            {
+                var root = rp.Root.transform;
+                Vector3 target = root.position + Vector3.down * 0.8f;
+                camGo = new GameObject("DevShotCam");
+                var cam = camGo.AddComponent<Camera>();
+                cam.fieldOfView = 50; cam.nearClipPlane = 0.05f; cam.farClipPlane = 500f;
+                // render only the avatar (layer 31) on a plain background so scenery can't hide it
+                foreach (var t in rp.Root.GetComponentsInChildren<Transform>(true)) t.gameObject.layer = 31;
+                cam.cullingMask = 1 << 31;
+                cam.clearFlags = CameraClearFlags.SolidColor;
+                cam.backgroundColor = new Color(0.55f, 0.7f, 0.85f);
+                camGo.transform.position = target + root.TransformDirection(localDir) * 3f + Vector3.up * 0.2f;
+                camGo.transform.LookAt(target);
+                rtex = new RenderTexture(640, 640, 24);
+                cam.targetTexture = rtex;
+                cam.Render();
+                RenderTexture.active = rtex;
+                var tex = new Texture2D(640, 640, TextureFormat.RGB24, false);
+                tex.ReadPixels(new Rect(0, 0, 640, 640), 0, 0);
+                tex.Apply();
+                RenderTexture.active = null;
+                File.WriteAllBytes(Path.Combine(rt.SettingsDir, file), tex.EncodeToPNG());
+                UnityEngine.Object.Destroy(tex);
+                Line("shot " + file);
+            }
+            catch (Exception e) { Line("shot failed: " + e.Message); }
+            finally
+            {
+                foreach (var t in rp.Root.GetComponentsInChildren<Transform>(true)) t.gameObject.layer = 0;
+                if (camGo != null) { camGo.GetComponent<Camera>().targetTexture = null; UnityEngine.Object.Destroy(camGo); }
+                if (rtex != null) UnityEngine.Object.Destroy(rtex);
+            }
+        }
+
         public void OnDev(string cmd)
         {
-            var p = cmd.Split('\t');
+            var p = cmd.Split('\t', '@');
             switch (p[0])
             {
                 case "done":
                     Line("FSM stats: sent " + rt.Fsms.Sent + " applied " + rt.Fsms.Applied + " fallback " + rt.Fsms.Fallbacks + " missing " + rt.Fsms.Missing);
-                    Line("Obj stats: corrections " + rt.Objs.Corrections + " resyncReq " + rt.Objs.ResyncRequests + " rejected " + rt.Objs.RejectedPackets);
+                    Line("Obj stats: corrections " + rt.Objs.Corrections + " resyncReq " + rt.Objs.ResyncRequests + " rejected " + rt.Objs.RejectedPackets +
+                         " spawned " + rt.Objs.Spawned + " unresolved " + rt.Objs.Unresolved);
+                    Line("FSM vars: tracked " + rt.FsmVars.VarsTracked + " applied " + rt.FsmVars.ValuesApplied + " states " + rt.FsmVars.StatesApplied +
+                         " missing " + rt.FsmVars.Missing + " rejected " + rt.FsmVars.Rejected + " sent " + rt.FsmVars.ValuesSent);
+                    Line("FSM digest: mismatches " + rt.FsmVars.DigestMismatches + " resync requested " + rt.FsmVars.ResyncRequested +
+                         " served " + rt.FsmVars.ResyncServed);
+                    Line("T16 missing FSM samples (" + rt.FsmVars.MissingSamples.Count + "):");
+                    foreach (var m in rt.FsmVars.MissingSamples) Line("  missing: " + m);
                     Finish();
                     break;
+                case "busy": busy.Add(uint.Parse(p[1])); break;
+                case "client-drive": ClientDriveTests(); break;
+                case "req-global":
+                {
+                    var gv = PlayMakerGlobals.Instance.Variables.FindFsmFloat(p[1]);
+                    if (gv != null) SendDev("expect-global@" + p[1] + "@" + gv.Value.ToString("R") + "@" + p[2]);
+                    break;
+                }
+                case "rejoin":
+                    Line("leaving session to rejoin");
+                    frames.Clear(); scheduled.Clear();
+                    // the game process may restart on the way to the main menu: persist the test state
+                    try
+                    {
+                        File.WriteAllText(Path.Combine(rt.SettingsDir, "devtest_part1.txt"), report.ToString());
+                        File.WriteAllText(Path.Combine(rt.SettingsDir, "devtest.txt"), "client-rejoin");
+                    }
+                    catch (Exception e) { Fail("T22-rejoin", "cannot persist test state: " + e.Message); }
+                    rt.Net.End("devtest rejoin");
+                    step = 10; stepAt = Now + 3f;
+                    break;
+                case "corrupt-var":
+                {
+                    var pm = rt.Fsms.ResolveKey(p[1], p[2], p[3], p[4]);
+                    var fv = pm != null ? pm.FsmVariables.FindFsmFloat(p[5]) : null;
+                    if (fv == null) { Fail("T15-fsm-heal", "cannot corrupt " + p[2] + " " + p[5]); break; }
+                    fv.Value = -777f;
+                    Line("T15 corrupted " + p[5] + " locally (digest must heal it)");
+                    break;
+                }
+                case "expect-walking":
+                {
+                    RemotePlayer rp = null; foreach (var r in rt.Players.Remote.Values) rp = r;
+                    if (rp == null || rp.Body == null) { Fail("T11-walk-anim", "no avatar body"); break; }
+                    Check("T11-walk-anim", rp.Body.Speed > 0.5f, "avatar speed " + rp.Body.Speed.ToString("F2") + " m/s");
+                    Shot(rp, "avatar_walking_live.png", Vector3.right);
+                    break;
+                }
+                case "expect-wheels":
+                {
+                    var car = rt.Vehicles.Get(uint.Parse(p[1]));
+                    float want = float.Parse(p[2]);
+                    float here = AvgWheelSpin(car);
+                    Check(p.Length > 3 ? p[3] : "T12-wheel-spin", car != null && want > 0.5f && Mathf.Abs(here - want) < Mathf.Max(1f, want * 0.5f),
+                          "here=" + here.ToString("F2") + " host=" + want.ToString("F2") + " rad/s");
+                    break;
+                }
+                case "expect-ai":
+                {
+                    int ok = 0, bad = 0, unbound = 0; var bads = new List<string>();
+                    for (int i = 1; i + 3 < p.Length; i += 4)
+                    {
+                        uint id = uint.Parse(p[i]);
+                        var want = new Vector3(float.Parse(p[i + 1]), float.Parse(p[i + 2]), float.Parse(p[i + 3]));
+                        NetObj o;
+                        if (!rt.Objs.ById.TryGetValue(id, out o) || !o.Alive) { unbound++; continue; }
+                        float d = (o.Tr.position - want).magnitude;
+                        if (d < 6f) ok++; else { bad++; bads.Add(o.Go.name + " " + d.ToString("F1") + "m"); }
+                    }
+                    Check("T13-ai-traffic", bad == 0 && ok > 0, "ok=" + ok + " off=" + bad + " unbound=" + unbound + " " + string.Join(", ", bads.ToArray()));
+                    break;
+                }
+                case "expect-npc":
+                {
+                    var t = rt.Npcs.Find(p[1]);
+                    if (t == null) { Fail("T14-npc", "not tracked here: " + p[1] + " (tracked " + rt.Npcs.Tracked + ")"); break; }
+                    var want = new Vector3(float.Parse(p[2]), float.Parse(p[3]), float.Parse(p[4]));
+                    float d = (t.position - want).magnitude;
+                    Check("T14-npc", d < 1.5f && t.gameObject.activeInHierarchy.ToString() == p[5],
+                          "distance " + d.ToString("F2") + " m active=" + t.gameObject.activeInHierarchy + " host=" + p[5] + " applied=" + rt.Npcs.Applied);
+                    break;
+                }
+                case "expect-var":
+                {
+                    var pm = rt.Fsms.ResolveKey(p[1], p[2], p[3], p[4]);
+                    if (pm == null) { Fail(p[7], "FSM not found " + p[2] + " <" + p[3] + ">"); break; }
+                    var fv = pm.FsmVariables.FindFsmFloat(p[5]);
+                    float want = float.Parse(p[6]);
+                    Check(p[7], fv != null && Mathf.Abs(fv.Value - want) <= Mathf.Max(0.01f, Mathf.Abs(want) * 0.01f),
+                          "here=" + (fv != null ? fv.Value.ToString("R") : "null") + " host=" + p[6] + " (" + p[5] + ")");
+                    break;
+                }
+                case "expect-rpm":
+                {
+                    var car = rt.Vehicles.Get(uint.Parse(p[1]));
+                    float want = float.Parse(p[2]);
+                    if (car == null || car.Dt == null) { Fail("T10-remote-rpm", "car not found here"); break; }
+                    Check("T10-remote-rpm", Mathf.Abs(car.Dt.rpm - want) < 50f, "here=" + car.Dt.rpm.ToString("F0") + " host=" + p[2] +
+                          " received=" + rt.Vehicles.Received + " carRpm=" + car.Rpm + " age=" + (Now - car.RecvAt).ToString("F2") +
+                          " owner=" + car.O.Owner + " me=" + rt.Net.LocalId + " dtEnabled=" + car.Dt.enabled);
+                    break;
+                }
+                case "expect-detached":
+                {
+                    uint id = uint.Parse(p[1]);
+                    var want = new Vector3(float.Parse(p[2]), float.Parse(p[3]), float.Parse(p[4]));
+                    NetObj o;
+                    if (!rt.Objs.ById.TryGetValue(id, out o) || !o.Alive) { Fail("T7-detached", "part " + id + " not bound here (unresolved " + rt.Objs.Unresolved + ")"); break; }
+                    float d = (o.Tr.position - want).magnitude;
+                    Check("T7-detached", o.Tr.parent == null && d < 0.3f,
+                          "parent='" + ParentPath(o.Tr) + "' distance " + d.ToString("F3") + " m tag=" + o.Go.tag);
+                    break;
+                }
+                case "expect-attached":
+                {
+                    uint id = uint.Parse(p[1]);
+                    var want = new Vector3(float.Parse(p[3]), float.Parse(p[4]), float.Parse(p[5]));
+                    NetObj o;
+                    if (!rt.Objs.ById.TryGetValue(id, out o) || !o.Alive) { Fail("T7-attached", "part " + id + " not bound here"); break; }
+                    var rb = o.Go.GetComponent<Rigidbody>();
+                    string kin = rb != null ? (rb.isKinematic ? "kinematic" : "dynamic") : "none";
+                    float d = (o.Tr.localPosition - want).magnitude;
+                    string par = ParentPath(o.Tr);
+                    Check("T7-attached", par == p[2] && d < 0.02f && kin == p[6],
+                          "parent='" + par + "' local distance " + d.ToString("F3") + " rb=" + kin + " (host rb=" + p[6] + ")");
+                    break;
+                }
                 case "expect-pos":
                 {
                     uint id = uint.Parse(p[1]);
@@ -378,25 +1132,51 @@ namespace MSCCoop.Dev
                 case "expect-avatar":
                 {
                     var want = new Vector3(float.Parse(p[1]), float.Parse(p[2]), float.Parse(p[3]));
+                    if (p.Length > 4)
+                    {
+                        RemotePlayer rp2 = null; foreach (var r in rt.Players.Remote.Values) rp2 = r;
+                        float d2 = rp2 != null ? (rp2.Root.transform.position - want).magnitude : -1;
+                        Check(p[4], rp2 != null && d2 < 1f, "distance " + d2.ToString("F2") + " m");
+                        break;
+                    }
                     RemotePlayer rp = null;
                     foreach (var r in rt.Players.Remote.Values) rp = r;
                     if (rp == null) { Fail("T5-avatar", "no remote avatar"); break; }
                     float d = (rp.Root.transform.position - want).magnitude;
-                    Check("T5-avatar", d < 1.5f, "distance " + d.ToString("F2") + " m");
+                    Check("T5-avatar", d < 1.5f, "distance " + d.ToString("F2") + " m (vehicle " + rp.VehicleId + ", last packet " +
+                          (Time.realtimeSinceStartup - rp.LastRecv).ToString("F2") + " s ago, avatar " + rp.Root.transform.position + " host " + want + ")");
+                    Check("T5-avatar-model", rp.Body != null, PlayerModel.TemplateInfo);
+                    Shot(rp, "avatar_front.png", Vector3.forward);
+                    Shot(rp, "avatar_side.png", Vector3.right);
+                    if (rp.Body != null)
+                    {
+                        // skinning updates once per frame: pose, then render on a later frame
+                        var body = rp.Body;
+                        After(0.5f, () => { holdPose = () => body.Pose(Mathf.PI / 2, 1f, 0f); });
+                        After(1.0f, () => Shot(rp, "avatar_walk.png", Vector3.right));
+                        After(1.2f, () => { holdPose = () => body.Pose(0, 0, 1f); });
+                        After(1.7f, () => Shot(rp, "avatar_sit.png", Vector3.right));
+                        After(1.9f, () => { holdPose = () => body.Pose(0, 0, 0); });
+                        After(2.4f, () => Shot(rp, "avatar_stand.png", Vector3.forward));
+                        After(2.6f, () => { holdPose = null; Line("INFO bones " + body.BoneReport); });
+                    }
                     break;
                 }
                 case "expect-global":
                 {
                     var v = PlayMakerGlobals.Instance.Variables.FindFsmFloat(p[1]);
                     float want = float.Parse(p[2]);
-                    Check("T6-global-" + p[1], v != null && Mathf.Abs(v.Value - want) < 0.01f, "here=" + (v != null ? v.Value.ToString("R") : "null") + " host=" + p[2]);
+                    Check(p.Length > 3 ? p[3] : "T6-global-" + p[1], v != null && Mathf.Abs(v.Value - want) < 0.01f, "here=" + (v != null ? v.Value.ToString("R") : "null") + " host=" + p[2]);
                     break;
                 }
                 case "expect-fsm":
                 {
                     var pm = rt.Fsms.ResolveKey(p[1], p[2], p[3], p[4]);
-                    if (pm == null) { Fail("T4-fsm", "FSM not found: " + p[2] + " <" + p[3] + ">"); break; }
-                    Check("T4-fsm", pm.ActiveStateName == p[5], "here=" + pm.ActiveStateName + " host=" + p[5] +
+                    string fsmTest = p.Length > 6 ? p[6] : "T4-fsm";
+                    if (pm == null) { Fail(fsmTest, "FSM not found: " + p[2] + " <" + p[3] + ">"); break; }
+                    int got; rt.Fsms.ReceivedByKey.TryGetValue(p[1] + "\t" + p[2] + "\t" + p[3] + "\t" + p[4], out got);
+                    Check(fsmTest + "-received", got > 0, "events received for this FSM: " + got);
+                    Check(fsmTest, pm.ActiveStateName == p[5], "here=" + pm.ActiveStateName + " host=" + p[5] +
                           " (applied " + rt.Fsms.Applied + ", fallback " + rt.Fsms.Fallbacks + ")");
                     break;
                 }

@@ -69,6 +69,7 @@ namespace MSCCoop.Sync
         Transform head;
         readonly InterpBuffer buf = new InterpBuffer();
         public uint VehicleId;
+        public PlayerModel.Body Body;
         Vector3 localHead; float localYaw;
         public float LastRecv;
         ushort lastSeq; bool hasSeq;
@@ -83,6 +84,14 @@ namespace MSCCoop.Sync
         {
             Id = id; Name = name;
             Root = new GameObject("CoopPlayer_" + id);
+            Body = PlayerModel.Create(Root.transform);
+            if (Body != null)
+            {
+                head = new GameObject("Head").transform;
+                head.SetParent(Root.transform, false);
+                return;
+            }
+            Log.Warn("No MSC character model found, using a simple avatar for " + name);
             var color = Palette[(int)(id % (ulong)Palette.Length)];
             var shader = Shader.Find("Diffuse") ?? Shader.Find("Legacy Shaders/Diffuse") ?? Shader.Find("Standard");
             Material mat = null;
@@ -123,6 +132,12 @@ namespace MSCCoop.Sync
         }
 
         public void Update(ObjectSync objs)
+        {
+            Move(objs);
+            if (Body != null) Body.Animate(Root.transform.position, VehicleId != 0);
+        }
+
+        void Move(ObjectSync objs)
         {
             if (VehicleId != 0)
             {

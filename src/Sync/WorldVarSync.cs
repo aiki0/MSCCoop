@@ -61,13 +61,19 @@ namespace MSCCoop.Sync
 
         // ------------------------------------------------------------ host
 
+        float nextFull;
+
         public void Update()
         {
             if (!s.IsHost) return;
             float now = Time.realtimeSinceStartup;
             if (now < nextSend) return;
             nextSend = now + 1f;
-            Send(null, false);
+            // Every few seconds send everything: a client-side change (local time skip while
+            // sleeping, money spent by a local-only action ...) never survives against the host.
+            bool full = now >= nextFull;
+            if (full) nextFull = now + 2f;
+            Send(null, full);
         }
 
         public void SendFull(Peer p) { Send(p, true); }

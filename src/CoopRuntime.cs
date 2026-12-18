@@ -12,13 +12,16 @@ namespace MSCCoop
     sealed class CoopRuntime : MonoBehaviour
     {
         public static CoopRuntime I;
-        public const string ModVersion = "0.1.0";
+        public const string ModVersion = "0.4.0";
 
         public Session Net;
         public ObjectSync Objs;
         public Players Players;
         public FsmSync Fsms;
         public WorldVarSync Vars;
+        public FsmVarSync FsmVars;
+        public VehicleSync Vehicles;
+        public NpcSync Npcs;
         public Dev.DevTest Test;
         public string SettingsDir;
         public ClientPhase Phase;
@@ -50,7 +53,11 @@ namespace MSCCoop
             Players = new Players(Net);
             Fsms = new FsmSync(Net, Objs);
             Vars = new WorldVarSync(Net);
+            FsmVars = new FsmVarSync(Net, Objs, Fsms);
+            Vehicles = new VehicleSync(Net, Objs);
+            Npcs = new NpcSync(Net);
             FsmSync.Install();
+            VehicleSync.Install();
 
             Net.CanAcceptJoinRequest = lobby => Application.loadedLevelName == "MainMenu";
             Net.OnJoinedLobby = SendHello;
@@ -81,6 +88,7 @@ namespace MSCCoop
         {
             string name = Application.loadedLevelName;
             Log.Info("Level loaded: " + name);
+            PlayerModel.ResetTemplate();
             if (name != "MainMenu") return;
 
             inGame = false; worldInitDone = false;
@@ -88,6 +96,9 @@ namespace MSCCoop
             Objs.Reset();
             Players.Clear();
             Fsms.Reset();
+            FsmVars.Reset();
+            Vehicles.Reset();
+            Npcs.Reset();
             if (Net.Active) Net.End("Palattiin päävalikkoon.");
             SaveSync.RestoreIfPending();
             if (Net.PendingLobby.IsValid()) Net.RequestJoin(Net.PendingLobby);
@@ -110,6 +121,9 @@ namespace MSCCoop
             Objs.OnWorldLoaded();
             Fsms.Reset();
             Vars.OnWorldLoaded();
+            FsmVars.Reset();
+            Vehicles.OnWorldLoaded();
+            Npcs.Reset();
             if (Net.IsClient)
             {
                 Phase = ClientPhase.Syncing;
@@ -122,6 +136,7 @@ namespace MSCCoop
 
         void Update()
         {
+            if (Test != null) Dev.BackgroundWindow.Guard();
             Guard("net", () => Net.Update());
             Guard("init", () => { if (inGame && !worldInitDone && Now >= worldReadyAt) InitWorld(); });
 
@@ -136,6 +151,9 @@ namespace MSCCoop
                 bool synced = Net.IsHost || (Net.IsClient && Phase == ClientPhase.Playing);
                 Fsms.Ready = synced;
                 if (synced) Guard("vars", Vars.Update);
+                if (synced) Guard("fsmvars", FsmVars.Update);
+                if (synced) Guard("vehicles", Vehicles.Update);
+                if (synced) Guard("npcs", Npcs.Update);
                 if (synced)
                 {
                     Guard("objects", () =>
@@ -277,6 +295,9 @@ namespace MSCCoop
                     if (!from.Welcomed || !InGame) return;
                     Objs.SendInitialSync(from);
                     Vars.SendFull(from);
+                    from.Ready = true; // FSM full sync is a targeted send; mark ready first so later deltas include them
+                    FsmVars.SendFull(from);
+                    Npcs.SendFull(from);
                     from.Ready = true;
                     var info = Net.Begin(Msg.PeerInfo);
                     info.U64(from.Id.m_SteamID); info.Str(from.Name); info.Bool(true);
@@ -290,6 +311,10 @@ namespace MSCCoop
                 case Msg.ResyncReq: if (from.Ready) Objs.OnResyncReq(from, r); break;
                 case Msg.PlayerState: if (from.Ready) Players.OnPlayerState(from, r); break;
                 case Msg.FsmEvent: if (from.Ready) Fsms.OnFsmEvent(from, r); break;
+                case Msg.FsmVars: if (from.Ready) FsmVars.OnFsmVars(from, r); break;
+                case Msg.FsmDigest: if (from.Ready) FsmVars.OnFsmDigest(from, r); break;
+                case Msg.FsmResyncReq: if (from.Ready) FsmVars.OnFsmResyncReq(from, r); break;
+                case Msg.VehState: if (from.Ready) Vehicles.OnVehState(from, r); break;
                 case Msg.Dev: if (Test != null) Test.OnDev(r.Str()); break;
             }
         }
@@ -344,6 +369,11 @@ namespace MSCCoop
                 case Msg.Digest: if (Phase == ClientPhase.Playing) Objs.OnDigest(r); break;
                 case Msg.PlayerState: if (InGame) Players.OnPlayerState(from, r); break;
                 case Msg.FsmEvent: if (Phase == ClientPhase.Playing) Fsms.OnFsmEvent(from, r); break;
+                case Msg.FsmVars: if (Phase == ClientPhase.Playing) FsmVars.OnFsmVars(from, r); break;
+                case Msg.FsmDigest: if (Phase == ClientPhase.Playing) FsmVars.OnFsmDigest(from, r); break;
+                case Msg.FsmResyncReq: if (Phase == ClientPhase.Playing) FsmVars.OnFsmResyncReq(from, r); break;
+                case Msg.VehState: if (Phase == ClientPhase.Playing) Vehicles.OnVehState(from, r); break;
+                case Msg.NpcStates: if (Phase == ClientPhase.Playing) Npcs.OnNpcStates(r); break;
                 case Msg.WorldVars: if (InGame) Vars.OnWorldVars(r); break;
                 case Msg.Dev: if (Test != null) Test.OnDev(r.Str()); break;
                 case Msg.PeerInfo:
@@ -401,6 +431,13 @@ namespace MSCCoop
                 if (u.Offset >= u.Data.Length && Net.Send(u.To, Net.Begin(Msg.SaveEnd), true))
                     uploads.RemoveAt(i);
             }
+        }
+
+        void LateUpdate()
+        {
+            if (InGame && Net.IsClient && Phase == ClientPhase.Playing) Guard("npcs-late", Npcs.LateUpdate);
+            if (InGame) Guard("vehicles-late", Vehicles.LateUpdate);
+            if (Test != null) { Guard("devtest-late", Test.LateUpdate); Dev.BackgroundWindow.Guard(); }
         }
 
         void OnGUI() { CoopGui.Draw(this); }

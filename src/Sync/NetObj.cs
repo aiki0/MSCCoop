@@ -3,7 +3,11 @@ using UnityEngine;
 
 namespace MSCCoop.Sync
 {
-    enum ObjKind : byte { Item = 1, Vehicle = 2 }
+    /// <summary>
+    /// Item: PART/ITEM tagged loose object. Vehicle: drivable car. Ai: AI traffic / NPC car, always
+    /// simulated by the host and followed by clients. Prop: any other loose physics object.
+    /// </summary>
+    enum ObjKind : byte { Item = 1, Vehicle = 2, Ai = 3, Prop = 4 }
 
     struct Snapshot
     {
@@ -113,6 +117,20 @@ namespace MSCCoop.Sync
 
         public bool Alive { get { return Go != null; } }
 
+        /// <summary>
+        /// Loose part/item that the game has installed onto something (car, engine, fuse box).
+        /// The game drives its transform from then on; we must not stream, follow or snap it.
+        /// Installed parts lose their PART tag and get a parent; detaching restores both.
+        /// </summary>
+        public bool Attached
+        {
+            get
+            {
+                return Kind == ObjKind.Item && Tr != null && Tr.parent != null &&
+                       !Go.CompareTag("PART") && !Go.CompareTag("ITEM");
+            }
+        }
+
         public bool IsMovingLocally()
         {
             var r = Rb;
@@ -169,9 +187,9 @@ namespace MSCCoop.Sync
         public void Snap(Vector3 pos, Quaternion rot)
         {
             if (RemoteActive) LeaveRemote();
-            if (Tr == null) return;
+            if (Tr == null || Attached) return;
             var r = Rb;
-            if (r != null && Tr.parent != null && r.isKinematic) return; // installed / attached part: game owns its transform
+            if (Tr.parent != null && (r == null || r.isKinematic)) return; // installed / attached part: game owns its transform
             Tr.position = pos;
             Tr.rotation = rot;
             if (r != null && !r.isKinematic)

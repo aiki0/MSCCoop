@@ -41,13 +41,18 @@ namespace MSCCoop
                                     (net.IsHost ? (p.Ready ? "  [pelissä]" : "  [liittyy]") : "  [host]"));
 
                 var o = rt.Objs;
-                GUILayout.Label("Objekteja: " + o.ById.Count + "   sitomatta: " + o.Unresolved);
+                GUILayout.Label("Objekteja: " + o.ById.Count + "   sitomatta: " + o.Unresolved + "   kloonattu: " + o.Spawned);
                 GUILayout.Label("Korjauksia: " + o.Corrections + "   resync-pyyntöjä: " + o.ResyncRequests +
                                 "   hylättyjä paketteja: " + o.RejectedPackets);
                 var f = rt.Fsms;
                 GUILayout.Label("FSM: lähetetty " + f.Sent + "  toistettu " + f.Applied + "  korjattu " + f.Fallbacks +
                                 "  puuttuu " + f.Missing + "  rajoitettu " + f.Dropped);
 
+                var fv = rt.FsmVars;
+                GUILayout.Label("Tila-arvot: seurataan " + fv.VarsTracked + "  lähetetty " + fv.ValuesSent + "  vastaanotettu " + fv.ValuesApplied +
+                                "  (" + (fv.BytesSent / 1024) + " kt)");
+                GUILayout.Label("Autot: lähetetty " + rt.Vehicles.Sent + "  vastaanotettu " + rt.Vehicles.Received +
+                                "   NPC:t: " + rt.Npcs.Tracked + " (lähetetty " + rt.Npcs.Sent + ", saatu " + rt.Npcs.Applied + ")");
                 if (GUILayout.Button("Lopeta sessio")) net.End("Lopetit session.");
             }
 

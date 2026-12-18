@@ -3,7 +3,7 @@ namespace MSCCoop.Net
     static class Protocol
     {
         /// <summary>Bump whenever wire format changes. Peers with different values refuse each other.</summary>
-        public const ushort Version = 2;
+        public const ushort Version = 3;
         public const int MaxPlayers = 4;
         public const int ChReliable = 0;
         public const int ChUnreliable = 1;
@@ -45,6 +45,7 @@ namespace MSCCoop.Net
         RestState = 41,     // reliable final pose
         Digest = 42,        // h->c  bucket hashes
         ResyncReq = 43,     // c->h  bucket
+        VehState = 45,      // unreliable: owner's drivetrain/wheels for remote cars
 
         // players
         PlayerState = 50,   // unreliable
@@ -52,6 +53,10 @@ namespace MSCCoop.Net
         // game logic
         WorldVars = 60,     // h->c  changed globals + clock/weather FSM vars
         FsmEvent = 70,      // any   player-caused PlayMaker transition (relayed by host)
+        NpcStates = 75,     // h->c  NPC people transform chains
+        FsmVars = 72,
+        FsmDigest = 73,     // any   authority's (address hash, value hash) of settled FSMs
+        FsmResyncReq = 74,  // any   receiver asks the authority to resend these FSMs       // any   authoritative FSM variables + stable states (relayed by host)
 
         // developer test harness
         Dev = 90,           // any   tab-separated test command

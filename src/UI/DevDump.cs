@@ -34,6 +34,7 @@ namespace MSCCoop
                                   (rb.GetComponent("CarDynamics") != null ? "  (vehicle)" : "") +
                                   (rb.isKinematic ? "  kinematic" : ""));
 
+                Sync.PlayerModel.DumpCandidates(sb);
                 sb.AppendLine("== FSMS");
                 int count = 0;
                 foreach (var fsm in Resources.FindObjectsOfTypeAll<PlayMakerFSM>())

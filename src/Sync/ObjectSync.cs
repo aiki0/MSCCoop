@@ -25,6 +25,8 @@ namespace MSCCoop.Sync
         uint nextId = 1;
 
         public bool WorldReady;
+        /// <summary>Objects kept claimed+locked as if held/driven (devtest drives cars without a player in them).</summary>
+        public readonly HashSet<uint> ForceLocked = new HashSet<uint>();
         public int Corrections;       // objects moved by resync (client)
         public int ResyncRequests;
         public int RejectedPackets;
@@ -34,9 +36,16 @@ namespace MSCCoop.Sync
         {
             public uint Id; public ObjKind Kind; public ulong Owner; public ushort Epoch; public bool Locked;
             public string Path; public string Name; public Vector3 Pos; public Quaternion Rot; public bool Moving;
+            public float RecvAt; public bool Runtime; public bool SpawnFailed;
         }
         readonly List<BindInfo> pendingBinds = new List<BindInfo>();
         public int Unresolved { get { return pendingBinds.Count; } }
+        /// <summary>Unresolved binds except AI traffic (random spawns differ between machines).</summary>
+        public int UnresolvedNonAi { get { int n = 0; foreach (var b in pendingBinds) if (b.Kind != ObjKind.Ai) n++; return n; } }
+        public int Spawned;           // client: objects cloned because the host spawned something we didn't
+        bool initialSyncDone;
+        /// <summary>Grace period for our own copy of a host spawn (replicated shop FSM etc.) before we clone one.</summary>
+        const float SpawnGrace = 4f;
 
         readonly int[] mismatchStreak = new int[Buckets];
         readonly float[] lastResyncReq = new float[Buckets];
@@ -59,20 +68,44 @@ namespace MSCCoop.Sync
         {
             foreach (var o in ById.Values) if (o.Alive && o.RemoteActive) o.LeaveRemote();
             ById.Clear(); byInstance.Clear(); pendingBinds.Clear();
-            nextId = 1; WorldReady = false;
-            Corrections = ResyncRequests = RejectedPackets = 0;
+            nextId = 1; WorldReady = false; initialSyncDone = false; ForceLocked.Clear();
+            Corrections = ResyncRequests = RejectedPackets = Spawned = 0;
         }
 
         // ================================================================ discovery
+
+        static readonly HashSet<string> NoPropRoots = new HashSet<string> { "PLAYER", "GUI", "Systems", "MSCCoop", "HUMANS" };
+        static readonly HashSet<string> AiRoots = new HashSet<string> { "TRAFFIC", "NPC_CARS" };
+
+        static bool HasRigidbodyAbove(Transform t)
+        {
+            for (var p = t.parent; p != null; p = p.parent) if (p.GetComponent<Rigidbody>() != null) return true;
+            return false;
+        }
+
+        public static ObjKind? Classify(Rigidbody rb)
+        {
+            var go = rb.gameObject;
+            string root = go.transform.root.name;
+            bool car = go.GetComponent("CarDynamics") != null;
+            if (AiRoots.Contains(root))
+                return !rb.isKinematic && (car || !HasRigidbodyAbove(go.transform)) ? ObjKind.Ai : (ObjKind?)null;
+            if (car) return ObjKind.Vehicle;
+            if (go.CompareTag("PART") || go.CompareTag("ITEM")) return ObjKind.Item;
+            // any other free physics body: boxes, firewood, junk, rolling things ...
+            if (rb.isKinematic || NoPropRoots.Contains(root) || root.StartsWith("CoopPlayer")) return null;
+            if (go.GetComponent<Joint>() != null || HasRigidbodyAbove(go.transform)) return null; // hinged / part of something
+            if (ObjectSync.PathOf(go.transform).Contains("RagDoll")) return null;
+            return ObjKind.Prop;
+        }
 
         static void Collect(List<KeyValuePair<GameObject, ObjKind>> list)
         {
             list.Clear();
             foreach (var rb in Object.FindObjectsOfType<Rigidbody>())
             {
-                var go = rb.gameObject;
-                if (go.GetComponent("CarDynamics") != null) list.Add(new KeyValuePair<GameObject, ObjKind>(go, ObjKind.Vehicle));
-                else if (go.CompareTag("PART") || go.CompareTag("ITEM")) list.Add(new KeyValuePair<GameObject, ObjKind>(go, ObjKind.Item));
+                var k = Classify(rb);
+                if (k.HasValue) list.Add(new KeyValuePair<GameObject, ObjKind>(rb.gameObject, k.Value));
             }
         }
 
@@ -104,6 +137,7 @@ namespace MSCCoop.Sync
         NetObj Register(uint id, GameObject go, ObjKind kind)
         {
             var o = new NetObj { Id = id, Go = go, Tr = go.transform, Kind = kind, Owner = s.IsClient ? s.HostId.m_SteamID : Me };
+            if (kind == ObjKind.Ai) o.Locked = true; // host drives AI traffic, nobody can take it
             ById[id] = o;
             byInstance[go.GetInstanceID()] = o;
             return o;
@@ -211,7 +245,8 @@ namespace MSCCoop.Sync
                 var b = new BindInfo
                 {
                     Id = r.U32(), Kind = (ObjKind)r.U8(), Owner = r.U64(), Epoch = r.U16(), Locked = r.Bool(),
-                    Path = r.Str(), Name = r.Str(), Pos = r.Vec3(), Rot = r.Quat(), Moving = r.Bool()
+                    Path = r.Str(), Name = r.Str(), Pos = r.Vec3(), Rot = r.Quat(), Moving = r.Bool(),
+                    RecvAt = Now, Runtime = initialSyncDone
                 };
                 if (!TryResolve(b)) pendingBinds.Add(b);
             }
@@ -257,7 +292,7 @@ namespace MSCCoop.Sync
                 List<GameObject> l;
                 if (candByName.TryGetValue(b.Name, out l))
                 {
-                    float best = loose ? float.MaxValue : (b.Kind == ObjKind.Vehicle ? 15f * 15f : 3f * 3f);
+                    float best = loose ? float.MaxValue : (b.Kind == ObjKind.Vehicle ? 15f * 15f : b.Kind == ObjKind.Ai ? 60f * 60f : 3f * 3f);
                     foreach (var c in l)
                     {
                         if (c == null || byInstance.ContainsKey(c.GetInstanceID())) continue;
@@ -293,7 +328,7 @@ namespace MSCCoop.Sync
             if (!ById.TryGetValue(id, out o)) { pendingBinds.RemoveAll(b => b.Id == id); return; }
             ById.Remove(id);
             RemoveInstance(o);
-            if (o.Alive && o.Kind == ObjKind.Item && o != held)
+            if (o.Alive && (o.Kind == ObjKind.Item || o.Kind == ObjKind.Prop) && o != held)
             {
                 Log.Dbg("Destroying " + o.Go.name + " (destroyed on host)");
                 Object.Destroy(o.Go);
@@ -304,7 +339,7 @@ namespace MSCCoop.Sync
 
         public void Claim(NetObj o, bool lockIt)
         {
-            if (o == null || !o.Alive) return;
+            if (o == null || !o.Alive || o.Kind == ObjKind.Ai) return;
             if (o.Owner == Me && o.Locked == lockIt && !o.PendingClaim) return;
             if (s.IsHost) { o.ClaimSentAt = Now; HostGrant(o, Me, lockIt, null); return; }
             if (o.PendingClaim && o.PendingLock == lockIt && Now - o.ClaimSentAt < 1.5f) return;
@@ -476,7 +511,7 @@ namespace MSCCoop.Sync
                 uint id = r.U32(); ushort epoch = r.U16(); ushort seq = r.U16();
                 Vector3 pos = r.Vec3(); Quaternion rot = r.Quat(); Vector3 vel = r.Vec3();
                 NetObj o;
-                if (!ById.TryGetValue(id, out o) || !o.Alive) continue;
+                if (!ById.TryGetValue(id, out o) || !o.Alive || o.Attached) continue;
                 if (!AcceptFrom(o, from, epoch)) { RejectedPackets++; continue; }
                 if (o.HasRecvSeq && !SeqNewer(seq, o.LastRecvSeq)) continue;
                 o.LastRecvSeq = seq; o.HasRecvSeq = true;
@@ -494,7 +529,7 @@ namespace MSCCoop.Sync
             uint id = r.U32(); ushort epoch = r.U16(); ushort seq = r.U16();
             Vector3 pos = r.Vec3(); Quaternion rot = r.Quat();
             NetObj o;
-            if (!ById.TryGetValue(id, out o) || !o.Alive) return;
+            if (!ById.TryGetValue(id, out o) || !o.Alive || o.Attached) return;
             if (!AcceptFrom(o, from, epoch)) { RejectedPackets++; return; }
             if (o.HasRecvSeq && SeqNewer(o.LastRecvSeq, seq)) return;
             o.LastRecvSeq = seq; o.HasRecvSeq = true;
@@ -526,15 +561,26 @@ namespace MSCCoop.Sync
             // What we hold / drive must be ours and locked. Retry after refusals or lost replies.
             EnsureLocked(held, now);
             EnsureLocked(vehicle, now);
+            foreach (var id in ForceLocked) { NetObj f; if (ById.TryGetValue(id, out f)) EnsureLocked(f, now); }
 
             foreach (var o in ById.Values)
             {
                 if (!o.Alive) continue;
 
+                if (o.Attached)
+                {
+                    // installed on both machines by the replicated Assembly FSM: game logic owns it now
+                    if (o.RemoteActive) o.LeaveRemote();
+                    o.Streaming = false;
+                    if (o.Owner == Me && o.Locked && o != held) ReleaseLock(o);
+                    continue;
+                }
+
                 if (o.Owner == Me && !o.PendingClaim)
                 {
                     // grant arrived after we already let go -> drop the stale lock
-                    if (o.Locked && o != held && o != vehicle) ReleaseLock(o);
+                    if (o.Locked && o != held && o != vehicle && o.Kind != ObjKind.Ai && !ForceLocked.Contains(o.Id)) ReleaseLock(o);
+                    if (o.Kind == ObjKind.Ai && !o.Go.activeInHierarchy) continue; // pooled / despawned car
                     StreamOwned(o, now);
                     continue;
                 }
@@ -608,6 +654,74 @@ namespace MSCCoop.Sync
         {
             ResolvePass(false);
             if (pendingBinds.Count > 0) ResolvePass(true);
+            if (pendingBinds.Count > 0) SpawnMissing();
+        }
+
+        /// <summary>
+        /// Client: the host created an object at runtime (shop purchase, spawner FSM ...) and our world
+        /// produced no matching copy within the grace period. Clone a same-named local object so both
+        /// worlds contain it. Only our temporary copy of the host's save is affected.
+        /// </summary>
+        void SpawnMissing()
+        {
+            float now = Now;
+            for (int i = pendingBinds.Count - 1; i >= 0; i--)
+            {
+                var b = pendingBinds[i];
+                if (!b.Runtime || b.SpawnFailed || b.Kind != ObjKind.Item || now - b.RecvAt < SpawnGrace) continue;
+                var tpl = FindTemplate(b.Name);
+                if (tpl == null)
+                {
+                    b.SpawnFailed = true; pendingBinds[i] = b;
+                    Log.Warn("No template to clone for host object " + b.Name + " (id " + b.Id + ")");
+                    continue;
+                }
+                var go = (GameObject)Object.Instantiate(tpl, b.Pos, b.Rot);
+                go.name = b.Name;
+                var rb = go.GetComponent<Rigidbody>();
+                if (rb != null) { rb.isKinematic = false; rb.velocity = Vector3.zero; rb.angularVelocity = Vector3.zero; }
+                pendingBinds.RemoveAt(i);
+                var o = Register(b.Id, go, b.Kind);
+                ApplyBind(o, b);
+                Spawned++;
+                Log.Info("Cloned " + b.Name + " for host object " + b.Id + " (template " + PathOf(tpl.transform) + ")");
+            }
+        }
+
+        /// <summary>"spoiled macaron box(itemx)" / "macaron box(Clone)" -> "macaron box"</summary>
+        static string BareName(string n)
+        {
+            int i = n.IndexOf('(');
+            if (i > 0) n = n.Substring(0, i);
+            n = n.Trim().ToLowerInvariant();
+            if (n.StartsWith("spoiled ")) n = n.Substring(8);
+            return n;
+        }
+
+        GameObject FindTemplate(string name)
+        {
+            Collect(scanList);
+            string bare = BareName(name);
+            GameObject best = null; int bestScore = -1;
+            foreach (var kv in scanList)
+            {
+                var go = kv.Key;
+                if (kv.Value != ObjKind.Item) continue;
+                int score;
+                if (go.name == name) score = 4;
+                else
+                {
+                    string other = BareName(go.name);
+                    if (other == bare) score = 2;
+                    else if (bare.Length >= 4 && other.Length >= 4 && (other.Contains(bare) || bare.Contains(other))) score = 0;
+                    else continue;
+                }
+                if (go.transform.parent == null) score += 2; // loose copy: not installed / not inside a box
+                var o = Find(go);
+                if (o == null || !o.RemoteActive) score += 1;
+                if (score > bestScore) { bestScore = score; best = go; }
+            }
+            return best;
         }
 
         void ResolvePass(bool loose)
@@ -654,6 +768,7 @@ namespace MSCCoop.Sync
         /// <summary>Client: all binds received - match leftovers that moved since the save.</summary>
         public void OnInitialSyncDone()
         {
+            initialSyncDone = true;
             if (pendingBinds.Count == 0) return;
             int before = pendingBinds.Count;
             ResolvePass(true);
@@ -665,7 +780,7 @@ namespace MSCCoop.Sync
 
         bool AtRest(NetObj o)
         {
-            if (!o.Alive || o.RemoteActive || o.Streaming || o.Locked || o.PendingClaim) return false;
+            if (!o.Alive || o.RemoteActive || o.Streaming || o.Locked || o.PendingClaim || o.Attached) return false;
             var r = o.Rb;
             if (r == null || r.isKinematic) return false;
             return !o.IsMovingLocally();

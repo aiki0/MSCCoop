@@ -11,12 +11,27 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
 3. **Yksi simuloija per objekti:** omistaja simuloi objektia ja muut seuraavat. Host ratkaisee kiistat, ja epoch-numero hylkää vanhentuneet paketit.
 4. **Lepoasento luotettavasti:** kun objekti pysähtyy, sen lopullinen asento lähetetään luotettavalla kanavalla.
 5. **Tarkistussummat:** host lähettää 2 s välein tarkisteen kaikista levossa olevista objekteista. Jos tarkiste ei täsmää kahdesti peräkkäin, objektit lähetetään uudestaan.
+6. **Pelilogiikan tarkisteet:** jokaisen FSM:n auktoriteetti (auton/esineen omistaja, muuten host) lähettää vuorotellen
+   tarkisteen asettuneiden FSM:ien arvoista. Jos vastaanottajan kopio poikkeaa kahdesti, se pyytää ko. FSM:n arvot uudelleen.
+7. **Jaetut globaalit** (kello, sää, rahat ...) lähetetään 5 s välein kokonaan, joten paikallinen muutos ei jää voimaan.
+8. **Uudelleenliittyminen:** liittyjä saa hostin nykytilan (objektit, FSM-arvot, NPC:t), ei pelkkää tallennusta.
 
-## Mitä toimii nyt (v0.1)
+## Mitä toimii nyt (v0.4)
 
 - Steam-lobby, kutsut ja liittyminen kaverilistasta
 - Tallennuksen siirto, varmuuskopio ja palautus
-- Pelaajahahmot (yksinkertainen malli + nimi)
+- Pelaajahahmot: pelin oma NPC-ihmismalli (kloonataan pelistä, ei omia assetteja) + nimi,
+  kävely- ja istuma-animaatio
+- Osien irrotus ja asennus autoon (Removal/Assembly-FSM:t), asennetut osat jätetään pelin hallintaan
+- Hostin luomat uudet objektit: jos pelaajan maailma ei tee omaa kopiota 4 s:ssa, se kloonataan
+- Kellonaika, sää, rahat ja muut jaetut globaalit, pelaajan aiheuttamat FSM-siirtymät (ovet, napit ...)
+- Kaikki irralliset fysiikkaobjektit (myös tagittomat laatikot, puut, roskat)
+- AI-liikenne: host ajaa, muut seuraavat (satunnaiset spawnit voivat puuttua toiselta)
+- NPC-ihmiset: host lähettää sijainnit ja näkyvyyden
+- Toisen ajaman auton moottori (kierrokset, vaihde, kaasu/jarru, ohjaus) ja renkaiden pyöriminen
+- Pelilogiikan muuttujat ja vakaat FSM-tilat (öljyt, polttoaine, kuluminen, lämmöt, laitteet ...):
+  auton/esineen omistaja on auktoriteetti, muu maailma hostin. Liittyjä saa täyden tilan.
+- Pelaajan kävely kosketusalueisiin (TRIGGER ENTER/EXIT) välitetään muille
 - Ajoneuvot: kuski omistaa auton, muut näkevät interpoloidun liikkeen
 - Irtotavarat (`PART`/`ITEM`): poimiminen, heittäminen ja töniminen
 - Desync-tarkistus ja automaattinen korjaus
@@ -24,10 +39,16 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
 
 ## Ei vielä (seuraavat vaiheet)
 
-- Pultit ja osien asennus (FSM-synkka)
-- Kaupassa ostaminen / uudet objektit (spawn)
-- Moottorin tila, valot, ovet, kellonaika, sää, rahat
-- Kunnollinen pelaajamalli ja animaatiot
+- Kuolema: pelaaja palaa valikkoon ja voi liittyä uudelleen (ei erillistä respawnia)
+- Nukkuessa aika kulkee hostin mukaan (asiakkaan oma aikahyppy korjautuu hostin arvoon)
+
+## Asennus kaverille (tai kaverin Claudelle)
+
+Valmis DLL: lataa `MSCCoop.dll` uusimmasta releasesta (`gh release download -R aiki0/MSCCoop -p MSCCoop.dll`)
+ja kopioi se pelin `Mods`-kansioon. Vaatii MSCLoaderin. WreckMP ei saa olla samaan aikaan päällä.
+
+Tai käännä itse: `git clone https://github.com/aiki0/MSCCoop` ja `dotnet build -c Release`
+(oletuspolku `C:\Program Files (x86)\Steam\steamapps\common\My Summer Car`, muuten `-p:GameDir="..."`).
 
 ## Rakentaminen
 
@@ -36,6 +57,13 @@ dotnet build -c Release
 ```
 
 Käännös kopioi `MSCCoop.dll` pelin `Mods`-kansioon. Pelikansion voi vaihtaa: `-p:GameDir="D:\...\My Summer Car"`.
+
+## Automaattitesti (kehittäjä)
+
+`tools\run-devtest.ps1` käynnistää kaksi pelikopiota (`My Summer Car - Claude1` host, `- Claude2` client)
+näkymättömälle Windows-työpöydälle, ajaa ~35 synkkatestiä (esineet, osat, autot, moottori, AI-liikenne, NPC:t,
+FSM-arvot, desync-korjaus, asiakkaan ajama auto, uudelleenliittyminen) ja palauttaa 0 vain jos kaikki menevät läpi.
+`-Visible` näyttää pelit normaalisti.
 
 ## Testaus (2 pelaajaa)
 

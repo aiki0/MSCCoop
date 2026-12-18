@@ -23,7 +23,9 @@ namespace MSCCoop.Sync
         readonly Session s;
         readonly ObjectSync objs;
 
-        public int Sent, Applied, Fallbacks, Missing, Dropped;
+        public int Sent, Applied, Fallbacks, Missing, Dropped, AlreadyThere;
+        /// <summary>Received events per FSM address key (same format as AddressKey).</summary>
+        public readonly Dictionary<string, int> ReceivedByKey = new Dictionary<string, int>();
         public static int TransitionsSeen;
         public static bool HookInstalled;
         public static string HookError = "";
@@ -84,10 +86,15 @@ namespace MSCCoop.Sync
             bool v;
             if (inputStateCache.TryGetValue(st, out v)) return v;
             v = false;
-            var actions = st.Actions;
-            if (actions != null)
-                foreach (var a in actions)
-                    if (a != null && InputActions.Contains(a.GetType().Name)) { v = true; break; }
+            try
+            {
+                // states of FSMs that were never active are not initialised; their Actions getter throws
+                var actions = st.Actions;
+                if (actions != null)
+                    foreach (var a in actions)
+                        if (a != null && InputActions.Contains(a.GetType().Name)) { v = true; break; }
+            }
+            catch (Exception) { return false; } // not initialised yet: decide again later, don't cache
             inputStateCache[st] = v;
             return v;
         }
@@ -108,6 +115,7 @@ namespace MSCCoop.Sync
         /// </summary>
         public static bool InputEdgeThisFrame()
         {
+            if (ForceInputEdge) return true;
             if (Time.frameCount != edgeFrame)
             {
                 edgeFrame = Time.frameCount;
@@ -117,11 +125,41 @@ namespace MSCCoop.Sync
             return edge;
         }
 
+        static readonly Dictionary<FsmState, bool> clickStateCache = new Dictionary<FsmState, bool>();
+
+        /// <summary>A state that waits for a button / key press (not just the mouse hovering).</summary>
+        public static bool IsClickState(FsmState st)
+        {
+            if (st == null) return false;
+            bool v;
+            if (clickStateCache.TryGetValue(st, out v)) return v;
+            try
+            {
+                v = false;
+                foreach (var a in st.Actions)
+                {
+                    if (a == null) continue;
+                    string n = a.GetType().Name;
+                    if (n.StartsWith("GetMouseButton") || n.StartsWith("GetButton") || n.StartsWith("GetKey") || n.StartsWith("CInputGet")) { v = true; break; }
+                }
+            }
+            catch (Exception) { return false; }
+            clickStateCache[st] = v;
+            return v;
+        }
+
+        /// <summary>Devtest: pretend a key/mouse press happened this frame (drives the real send filter).</summary>
+        public static bool ForceInputEdge;
+
         /// <summary>Was this transition caused by the local player's input?</summary>
         public static bool CausedByLocalInput(Fsm fsm, FsmTransition t)
         {
-            if (t == null || t.EventName == "FINISHED") return false;
+            if (t == null) return false;
+            if (CausedByLocalBody(fsm, t)) return true;
             if (!InputEdgeThisFrame()) return false;
+            // GetMouseButtonDown & co. often finish their state instead of sending a named event:
+            // FINISHED out of a click state on a press frame is the click itself (doors, levers ...)
+            if (t.EventName == "FINISHED") return IsClickState(fsm.ActiveState);
             if (IsInputState(fsm.ActiveState)) return true;
             var ed = Fsm.EventData;
             if (ed != null && ed.SentByFsm != null && ed.SentByFsm != fsm)
@@ -131,6 +169,20 @@ namespace MSCCoop.Sync
                 if (g != null && g.transform.root.name == "PLAYER") return true;
             }
             return false;
+        }
+
+        /// <summary>
+        /// Trigger zones entered / left by the local player's own body (walking into a building,
+        /// shop counter, job area ...). Remote avatars have no colliders, so these never fire on the
+        /// other machines and must be replicated. Vehicles are not included: their copies move on
+        /// every machine and fire the triggers there by themselves.
+        /// </summary>
+        static bool CausedByLocalBody(Fsm fsm, FsmTransition t)
+        {
+            string ev = t.EventName;
+            if (ev != "TRIGGER ENTER" && ev != "TRIGGER EXIT") return false;
+            var col = fsm.TriggerCollider;
+            return col != null && col.transform.root.name == "PLAYER";
         }
 
         // ============================================================ addressing
@@ -188,13 +240,35 @@ namespace MSCCoop.Sync
             return cur;
         }
 
+        // scene roots by name, including inactive ones (GameObject.Find only sees active objects;
+        // shop stock, item templates and pooled objects sit inactive at the root)
+        static readonly Dictionary<string, Transform> roots = new Dictionary<string, Transform>();
+        static float rootsBuiltAt = -10;
+
+        static Transform FindRoot(string name)
+        {
+            Transform t;
+            if (roots.TryGetValue(name, out t) && t != null) return t;
+            var go = GameObject.Find("/" + name);
+            if (go != null) return roots[name] = go.transform;
+            if (Time.realtimeSinceStartup - rootsBuiltAt < 2f) return null;
+            rootsBuiltAt = Time.realtimeSinceStartup;
+            roots.Clear();
+            foreach (var tr in Resources.FindObjectsOfTypeAll<Transform>())
+            {
+                if (tr == null || tr.parent != null || tr.hideFlags != HideFlags.None || tr.gameObject.hideFlags != HideFlags.None) continue;
+                if (!roots.ContainsKey(tr.name)) roots[tr.name] = tr;
+            }
+            return roots.TryGetValue(name, out t) ? t : null;
+        }
+
         static Transform FindRootPath(string path)
         {
             int slash = path.IndexOf('/');
             string root = slash < 0 ? path : path.Substring(0, slash);
-            var rootGo = GameObject.Find("/" + root);
-            if (rootGo == null) return null;
-            return slash < 0 ? rootGo.transform : FindChildPath(rootGo.transform, path.Substring(slash + 1));
+            var rootTr = FindRoot(root);
+            if (rootTr == null) return null;
+            return slash < 0 ? rootTr : FindChildPath(rootTr, path.Substring(slash + 1));
         }
 
         PlayMakerFSM Resolve(Address a)
@@ -251,6 +325,55 @@ namespace MSCCoop.Sync
 
         public bool Ready;
 
+        // ------------------------------------------------------------ helpers for other sync systems
+
+        public void WriteAddress(NetWriter w, Fsm fsm)
+        {
+            var a = AddressOf(fsm);
+            w.U32(a.ObjId); w.Str(a.Path); w.Str(a.FsmName); w.U8(a.Index);
+        }
+
+        public PlayMakerFSM ReadAddress(NetReader r)
+        {
+            string desc;
+            return ReadAddress(r, out desc);
+        }
+
+        /// <summary>Same as ReadAddress; also returns a readable form of the address (for diagnostics).</summary>
+        public PlayMakerFSM ReadAddress(NetReader r, out string desc)
+        {
+            var a = new Address { ObjId = r.U32(), Path = r.Str(), FsmName = r.Str(), Index = r.U8() };
+            desc = a.ObjId + ":" + a.Path + " <" + a.FsmName + ">#" + a.Index;
+            return Resolve(a);
+        }
+
+        /// <summary>Stable 32-bit id of an FSM's network address (identical on every machine).</summary>
+        public uint AddressHash(Fsm fsm)
+        {
+            var a = AddressOf(fsm);
+            unchecked
+            {
+                uint h = 2166136261u;
+                h = (h ^ a.ObjId) * 16777619u;
+                foreach (char c in a.Path) h = (h ^ c) * 16777619u;
+                h = (h ^ '|') * 16777619u;
+                foreach (char c in a.FsmName) h = (h ^ c) * 16777619u;
+                h = (h ^ a.Index) * 16777619u;
+                return h;
+            }
+        }
+
+        /// <summary>Jump to a state without replicating it (used by state sync).</summary>
+        public static bool ForceState(Fsm fsm, string state)
+        {
+            var target = fsm.GetState(state);
+            if (target == null || switchState == null) return false;
+            applying++;
+            try { switchState.Invoke(fsm, new object[] { target }); }
+            finally { applying--; }
+            return true;
+        }
+
         // ------------------------------------------------------------ test helpers
 
         public string AddressKey(PlayMakerFSM pm)
@@ -278,6 +401,37 @@ namespace MSCCoop.Sync
             finally { applying--; }
         }
 
+        /// <summary>Jump an FSM straight into a state locally and on every peer (receivers use the fallback path).</summary>
+        public void TestSwitch(PlayMakerFSM pm, string toState)
+        {
+            var target = pm.Fsm.GetState(toState);
+            if (target == null) throw new ArgumentException("no state " + toState + " in " + pm.FsmName);
+            var a = AddressOf(pm.Fsm);
+            var w = s.Begin(Msg.FsmEvent);
+            w.U32(a.ObjId); w.Str(a.Path); w.Str(a.FsmName); w.U8(a.Index);
+            w.Str("\u0001"); w.Str(""); w.Str(toState);
+            if (s.IsHost) s.Broadcast(w, true); else s.SendToHost(w, true);
+            Sent++;
+            applying++;
+            try { switchState.Invoke(pm.Fsm, new object[] { target }); }
+            finally { applying--; }
+        }
+
+        /// <summary>
+        /// Replicate "the player clicked while the FSM was in <paramref name="fromState"/>" and apply it
+        /// here through the same path a receiver uses (event if we are in that state, else jump).
+        /// </summary>
+        public void TestFireAs(PlayMakerFSM pm, string fromState, string evName, string toState)
+        {
+            var a = AddressOf(pm.Fsm);
+            var w = s.Begin(Msg.FsmEvent);
+            w.U32(a.ObjId); w.Str(a.Path); w.Str(a.FsmName); w.U8(a.Index);
+            w.Str(fromState); w.Str(evName); w.Str(toState);
+            if (s.IsHost) s.Broadcast(w, true); else s.SendToHost(w, true);
+            Sent++;
+            Apply(pm.Fsm, fromState, evName, toState);
+        }
+
         // ============================================================ receive
 
         public void OnFsmEvent(Peer from, NetReader r)
@@ -293,6 +447,8 @@ namespace MSCCoop.Sync
                 s.Broadcast(w, true, from);
             }
 
+            string rk = a.ObjId + "\t" + a.Path + "\t" + a.FsmName + "\t" + a.Index;
+            int rc; ReceivedByKey.TryGetValue(rk, out rc); ReceivedByKey[rk] = rc + 1;
             var pm = Resolve(a);
             if (pm == null)
             {
@@ -314,6 +470,8 @@ namespace MSCCoop.Sync
                     foreach (var e in fsm.Events) if (e != null && e.Name == evName) { ev = e; break; }
                     if (ev != null) { fsm.Event(ev); Applied++; return; }
                 }
+                // Already there (both machines saw the same cause): don't run the state twice.
+                if (fsm.ActiveStateName == toState) { AlreadyThere++; return; }
                 // Our copy is in another state (missed/raced event): jump to where the sender went.
                 var target = fsm.GetState(toState);
                 if (target != null && switchState != null)
@@ -326,6 +484,6 @@ namespace MSCCoop.Sync
             finally { applying--; }
         }
 
-        public void Reset() { resolveCache.Clear(); rate.Clear(); inputStateCache.Clear(); Ready = false; }
+        public void Reset() { resolveCache.Clear(); rate.Clear(); inputStateCache.Clear(); clickStateCache.Clear(); ReceivedByKey.Clear(); Ready = false; }
     }
 }
