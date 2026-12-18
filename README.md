@@ -16,7 +16,7 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
 7. **Jaetut globaalit** (kello, sää, rahat ...) lähetetään 5 s välein kokonaan, joten paikallinen muutos ei jää voimaan.
 8. **Uudelleenliittyminen:** liittyjä saa hostin nykytilan (objektit, FSM-arvot, NPC:t), ei pelkkää tallennusta.
 
-## Mitä toimii nyt (v0.5)
+## Mitä toimii nyt (v0.5.1)
 
 - Steam-lobby, kutsut ja liittyminen kaverilistasta
 - Tallennuksen siirto, varmuuskopio ja palautus
@@ -40,6 +40,14 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
 - Irtotavarat (`PART`/`ITEM`): poimiminen, heittäminen ja töniminen
 - Desync-tarkistus ja automaattinen korjaus
 - Kehittäjädumppi FSM:istä (seuraavia vaiheita varten)
+- **Tallenna ja lopeta** (ESC-valikon yläreunassa, myös F8-ikkunassa): hostilla ajaa pelin oman tallennuksen
+  (sama kuin vessassa/sängyssä) ja tallentaa jokaisen pelaajan sijainnin, auton/kyytipaikan ja omat tilat
+  (nälkä, jano, väsymys, stressi, virtsa, likaisuus, humala, palovammat, allergia) tiedostoon
+  `Mods/Config/Mod Settings/MSCCoop/players.json` SteamID:n mukaan. Pelaajat palaavat valikkoon viestillä
+  "Host tallensi ja lopetti". Pelaajan napista host tallentaa vain sen pelaajan tilan ja pelaaja poistuu.
+  Kun sama pelaaja liittyy uudelleen, hän jatkaa samasta kohdasta (kyytipaikalla tai trailerilla samassa kohdassa,
+  kuskin paikalta auton viereen). Tila päivittyy myös tavallisessa poistumisessa ja aikakatkaisussa (viimeisin tieto,
+  noin 5 s välein). Rahat ovat edelleen yhteiset (hostin)
 
 ## Ei vielä (seuraavat vaiheet)
 

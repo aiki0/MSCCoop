@@ -251,7 +251,7 @@ namespace MSCCoop.Dev
                         awayItemMoved = true;
                         int owned = 0;
                         foreach (var o in rt.Objs.ById.Values) if (o.Owner == firstClient) owned++;
-                        Check("T23-reclaimed", ownedBeforeLeave > 0 && owned == 0 && !rt.Net.Peers.ContainsKey(firstClient),
+                        Check("T23-reclaimed", ownedBeforeLeave > 0 && owned == 0 && !rt.Net.Peers.ContainsValue(firstPeer),
                               "owned before leaving " + ownedBeforeLeave + ", still owned by the gone client " + owned);
                         // only objects from the save: a rejoiner cannot bind parts that fell off / were spawned this session
                         var runtime = new HashSet<uint>();
@@ -277,7 +277,6 @@ namespace MSCCoop.Dev
                     step = 8; stepAt = Now + 6f;
                     break;
                 case 8:
-                    SendDev("done");
                     Line("FSM stats: sent " + rt.Fsms.Sent + " applied " + rt.Fsms.Applied + " fallback " + rt.Fsms.Fallbacks + " missing " + rt.Fsms.Missing);
                     Line("Obj stats: corrections " + rt.Objs.Corrections + " resyncReq " + rt.Objs.ResyncRequests + " rejected " + rt.Objs.RejectedPackets);
                     // nobody touched anything except the scripted test: background clocks must not leak
