@@ -29,6 +29,63 @@ namespace MSCCoop.Dev
 
         DevTest(CoopRuntime runtime, bool host) { rt = runtime; isHost = host; }
 
+        /// <summary>
+        /// Test instances never touch the real save folder (shared with the developer's own game):
+        /// ES2 and SaveSync use "&lt;game copy&gt;/devsave", reset each run from a one-time copy "devsave_seed".
+        /// Called before the runtime starts. If the redirect fails the test is cancelled.
+        /// </summary>
+        public static void RedirectSaves(string settingsDir)
+        {
+            string file = Path.Combine(settingsDir, "devtest.txt");
+            if (!File.Exists(file)) return;
+            try
+            {
+                string mode = File.ReadAllText(file).Trim().ToLowerInvariant();
+                string root = Path.GetDirectoryName(Application.dataPath);
+                string dir = Path.Combine(root, "devsave"), seed = Path.Combine(root, "devsave_seed");
+                if (!Directory.Exists(seed))
+                {
+                    Directory.CreateDirectory(seed);
+                    foreach (var f in SaveSync.Files)
+                    {
+                        string src = Path.Combine(Application.persistentDataPath, f); // read only
+                        if (File.Exists(src)) File.Copy(src, Path.Combine(seed, f), true);
+                    }
+                }
+                if (mode != "client-rejoin" || !Directory.Exists(dir))
+                {
+                    if (Directory.Exists(dir)) Directory.Delete(dir, true);
+                    Directory.CreateDirectory(dir);
+                    foreach (var f in Directory.GetFiles(seed)) File.Copy(f, Path.Combine(dir, Path.GetFileName(f)), true);
+                }
+                // ES2's cached persistent path (an ES2GlobalSettings.Awake in a scene can reset defaultPCDataPath, not this)
+                const System.Reflection.BindingFlags sp = System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.Public;
+                Type.GetType("ES2FilenameData, ES2").GetField("persistentDataPath", sp).SetValue(null, dir.Replace('\\', '/'));
+                SaveSync.OverrideSaveDir(dir);
+                if (!SavesRedirected()) throw new Exception("ES2 still saves to " + Es2Path());
+                Log.Info("devtest: saves redirected to " + dir);
+            }
+            catch (Exception e)
+            {
+                Log.Error("devtest: cannot redirect saves, test cancelled: " + e);
+                try { File.Delete(file); } catch { }
+            }
+        }
+
+        static string Es2Path()
+        {
+            return (string)Type.GetType("ES2FilenameData, ES2").GetMethod("GetPersistentPath").Invoke(null, null);
+        }
+
+        /// <summary>True while ES2 and SaveSync both write the test copy's own folder.</summary>
+        static bool SavesRedirected()
+        {
+            string real = Path.GetFullPath(Application.persistentDataPath).TrimEnd('\\', '/');
+            foreach (var d in new[] { Es2Path(), SaveSync.SaveDir })
+                if (string.Equals(Path.GetFullPath(d).TrimEnd('\\', '/'), real, StringComparison.OrdinalIgnoreCase)) return false;
+            return true;
+        }
+
         public static DevTest TryCreate(CoopRuntime rt)
         {
             string file = Path.Combine(rt.SettingsDir, "devtest.txt");
@@ -37,6 +94,7 @@ namespace MSCCoop.Dev
             File.Delete(file); // one-shot: normal launches are never affected
             Log.Info("DEVTEST mode: " + mode);
             var t = new DevTest(rt, mode == "host");
+            if (t.isHost) try { File.Delete(rt.Saves.FilePath); } catch { } // resume tests start from an empty players.json
             if (mode == "client-rejoin")
             {
                 // MSCLoader restarts the game when a session returns to the main menu: carry on here
@@ -133,6 +191,12 @@ namespace MSCCoop.Dev
                 if (!keep) frames.RemoveAt(i);
             }
             if (finished) return;
+            if (!isHost && hostQuitArmed && !rt.Net.Active)
+            {
+                Check("T30-client-told", rt.Net.Status == "Host tallensi ja lopetti.", "status '" + rt.Net.Status + "'");
+                Finish();
+                return;
+            }
             for (int i = scheduled.Count - 1; i >= 0; i--)
             {
                 if (Now < scheduled[i].Key) continue;
@@ -165,7 +229,7 @@ namespace MSCCoop.Dev
                     break;
                 case 3:
                     foreach (var p in rt.Net.Peers.Values)
-                        if (p.Ready) { Line("client ready: " + p.Name); firstClient = p.Id.m_SteamID; step = 4; stepAt = Now + 10f; return; }
+                        if (p.Ready) { Line("client ready: " + p.Name); firstClient = p.Id.m_SteamID; firstPeer = p; step = 4; stepAt = Now + 10f; return; }
                     if (Now >= clientDeadline) { Fail("client-join", "no client within 300 s"); Finish(); }
                     break;
                 case 4:
@@ -194,9 +258,14 @@ namespace MSCCoop.Dev
                         foreach (var o in rt.Objs.ById.Values) if (o.Id > initialMaxId) runtime.Add(o.Id);
                         awayItem = PickRestingItem(runtime);
                         if (awayItem != null) { awayItem.Tr.position += new Vector3(0.7f, 1.2f, 0.4f); awayItem.Rb.WakeUp(); Line("T22 moved " + awayItem.Go.name + " while client away"); }
+                        // T28: the client left with "save & quit": its state is in players.json
+                        var st = rt.Saves.Stored(firstClient);
+                        float hunger; bool hasHunger = st != null && st.Stats.TryGetValue("PlayerHunger", out hunger) && Mathf.Abs(hunger - ResumeStats[0]) < 1f;
+                        Check("T28-sidecar-client-quit", File.Exists(rt.Saves.FilePath) && st != null && hasHunger,
+                              st != null ? "pos " + PlayerSnapshot.V(st.Pos) + " stats " + st.Stats.Count + " saved " + st.SavedAt : "no entry for " + firstClient);
                     }
                     foreach (var p in rt.Net.Peers.Values)
-                        if (p.Ready && p.Id.m_SteamID != firstClient) { Line("client rejoined: " + p.Name); step = 7; stepAt = Now + 12f; return; }
+                        if (p.Ready && p != firstPeer) { Line("client rejoined: " + p.Name + " (same id " + (p.Id.m_SteamID == firstClient) + ")"); step = 7; stepAt = Now + 12f; return; }
                     if (Now >= clientDeadline) { Fail("T22-rejoin", "client did not rejoin within 300 s"); step = 8; }
                     stepAt = Now + 1f;
                     break;
@@ -214,9 +283,69 @@ namespace MSCCoop.Dev
                     // nobody touched anything except the scripted test: background clocks must not leak
                     Check("no-spurious-fsm", rt.Fsms.Sent <= 9, "sent=" + rt.Fsms.Sent);
                     Check("T17-no-reject-storm", rt.Objs.RejectedPackets < 20, "rejected=" + rt.Objs.RejectedPackets);
-                    Finish();
+                    // T30: host "save & quit" (client logs its stats now and must be told why the session ends)
+                    SendDev("prep-host-savequit");
+                    step = 9; stepAt = Now + 3f;
                     break;
+                case 9:
+                    if (!SavesRedirected()) { Fail("T30-host-save-quit", "saves not redirected (" + Es2Path() + "): not saving"); Finish(); return; }
+                    quitStartedLocal = DateTime.Now.AddSeconds(-1);
+                    Line("T30 host save & quit");
+                    rt.Saves.StartSaveQuit();
+                    step = 10; clientDeadline = Now + 30f;
+                    break;
+                case 10:
+                {
+                    // poll every frame: the game loads the main menu a few seconds after saving
+                    var st = rt.Saves.Stored(firstClient);
+                    DateTime saved;
+                    bool sidecar = st != null && DateTime.TryParse(st.SavedAt, out saved) && saved >= quitStartedLocal;
+                    DateTime since = rt.Saves.GameSaveStartedUtc;
+                    bool game = since != DateTime.MinValue;
+                    foreach (var f in new[] { "defaultES2File.txt", "items.txt" })
+                    {
+                        string fp = Path.Combine(SaveSync.SaveDir, f);
+                        game &= File.Exists(fp) && File.GetLastWriteTimeUtc(fp) >= since.AddSeconds(-1);
+                    }
+                    if ((sidecar && game) || Now >= clientDeadline)
+                    {
+                        Check("T30-host-sidecar", sidecar, st != null ? "client saved " + st.SavedAt : "no entry for " + firstClient);
+                        Check("T30-host-game-save", game, "save dir " + SaveSync.SaveDir + ", started " + (since == DateTime.MinValue ? "never" : since.ToString("o")) + ", status '" + rt.Net.Status + "'");
+                        Check("T30-host-session-ended", !rt.Net.Active, rt.Net.Status);
+                        Finish();
+                    }
+                    break;
+                }
             }
+        }
+
+        /// <summary>T28: values the client stores before its save &amp; quit and must get back after rejoining.</summary>
+        static readonly string[] ResumeStatNames = { "PlayerHunger", "PlayerThirst", "PlayerFatigue", "PlayerStress", "PlayerUrine", "PlayerDirtiness" };
+        static readonly float[] ResumeStats = { 12.5f, 23.5f, 34.5f, 45.5f, 56.5f, 67.5f };
+        string ExpectFile { get { return Path.Combine(rt.SettingsDir, "devtest_expect.txt"); } }
+        DateTime quitStartedLocal;
+        Peer firstPeer;
+        bool hostQuitArmed;
+        float resumeDeadline;
+
+        void CheckResume()
+        {
+            string[] want;
+            try { want = File.ReadAllLines(ExpectFile); }
+            catch (Exception e) { Fail("T28-resume", "no expectation file: " + e.Message); return; }
+            var lp = rt.Players.Local.Player;
+            var p = want[0].Split('\t');
+            var wantPos = new Vector3(float.Parse(p[0]), float.Parse(p[1]), float.Parse(p[2]));
+            float d = lp != null ? (lp.transform.position - wantPos).magnitude : -1;
+            Check("T28-resume-position", lp != null && d < 1.5f, "distance " + d.ToString("F2") + " m (" + rt.Saves.RestoreInfo + ")");
+            var g = PlayMakerGlobals.Instance.Variables;
+            var bad = new List<string>();
+            for (int i = 0; i < ResumeStatNames.Length; i++)
+            {
+                var v = g.FindFsmFloat(ResumeStatNames[i]);
+                if (v == null || Mathf.Abs(v.Value - ResumeStats[i]) > 1f) bad.Add(ResumeStatNames[i] + "=" + (v != null ? v.Value.ToString("F2") : "null"));
+            }
+            Check("T28-resume-stats", bad.Count == 0, bad.Count == 0 ? ResumeStatNames.Length + " stats restored" : string.Join(", ", bad.ToArray()));
         }
 
         void ClientSteps()
@@ -253,6 +382,7 @@ namespace MSCCoop.Dev
                     {
                         // same process continued: the restart marker is not needed
                         try { File.Delete(Path.Combine(rt.SettingsDir, "devtest.txt")); File.Delete(Path.Combine(rt.SettingsDir, "devtest_part1.txt")); } catch { }
+                        Check("T28-own-save-restored", !SaveSync.RestorePending, "client save backup restored after save & quit");
                         Line("rejoining");
                         rt.Net.JoinLoopback();
                         step = 11; stepAt = Now + 10f; rejoinDeadline = Now + 300f;
@@ -260,10 +390,19 @@ namespace MSCCoop.Dev
                     else stepAt = Now + 1f;
                     break;
                 case 11:
-                    if (rt.Phase == ClientPhase.Playing) { Pass("T22-rejoin", "playing again, bound " + rt.Objs.ById.Count); step = 4; stepAt = Now + 200f; return; }
+                    if (rt.Phase == ClientPhase.Playing) { Pass("T22-rejoin", "playing again, bound " + rt.Objs.ById.Count); step = 12; resumeDeadline = Now + 30f; stepAt = Now + 1f; return; }
                     if (!rt.Net.Active) { Line("retry rejoin (" + rt.Net.Status + ")"); rt.Net.JoinLoopback(); }
                     if (Now > rejoinDeadline) { Fail("T22-rejoin", "never reached Playing again"); Finish(); return; }
                     stepAt = Now + 10f;
+                    break;
+                case 12:
+                    if (rt.Saves.RestoreApplied) { stepAt = Now + 1.5f; step = 13; return; }
+                    if (Now > resumeDeadline) { Fail("T28-resume", "no stored state applied after rejoin"); step = 4; stepAt = Now + 200f; return; }
+                    stepAt = Now + 0.5f;
+                    break;
+                case 13:
+                    CheckResume();
+                    step = 4; stepAt = Now + 200f;
                     break;
             }
         }
@@ -568,7 +707,7 @@ namespace MSCCoop.Dev
                 case "ride-trailer":
                 {
                     NetObj car;
-                    if (rt.Objs.ById.TryGetValue(uint.Parse(p[2]), out car) && rt.Ride.Active) { rt.Ride.End(true); CheckExit("T25-exit-car", car); }
+                    if (rt.Objs.ById.TryGetValue(uint.Parse(p[2]), out car) && rt.Ride.Active) { rt.Ride.End(true); CheckExit("T29-exit-car", car); }
                     if (!rt.Objs.ById.TryGetValue(uint.Parse(p[1]), out v) || !v.Alive) { Fail("T26-trailer-local", "trailer not bound"); return; }
                     // stand in the middle of the deck: highest surface of the trailer itself
                     var b = Ride.LocalBounds(v);
@@ -1156,6 +1295,7 @@ namespace MSCCoop.Dev
             var p = cmd.Split('\t', '@');
             switch (p[0])
             {
+                case "prep-host-savequit":
                 case "done":
                     Line("FSM stats: sent " + rt.Fsms.Sent + " applied " + rt.Fsms.Applied + " fallback " + rt.Fsms.Fallbacks + " missing " + rt.Fsms.Missing);
                     Line("Obj stats: corrections " + rt.Objs.Corrections + " resyncReq " + rt.Objs.ResyncRequests + " rejected " + rt.Objs.RejectedPackets +
@@ -1166,6 +1306,7 @@ namespace MSCCoop.Dev
                          " served " + rt.FsmVars.ResyncServed);
                     Line("T16 missing FSM samples (" + rt.FsmVars.MissingSamples.Count + "):");
                     foreach (var m in rt.FsmVars.MissingSamples) Line("  missing: " + m);
+                    if (p[0] == "prep-host-savequit") { hostQuitArmed = true; break; }
                     Finish();
                     break;
                 case "busy": busy.Add(uint.Parse(p[1])); break;
@@ -1180,6 +1321,17 @@ namespace MSCCoop.Dev
                 case "rejoin":
                     Line("leaving session to rejoin");
                     frames.Clear(); scheduled.Clear();
+                    // T28: leave with "save & quit" from a known spot with known stats
+                    {
+                        var g = PlayMakerGlobals.Instance.Variables;
+                        for (int i = 0; i < ResumeStatNames.Length; i++) { var v = g.FindFsmFloat(ResumeStatNames[i]); if (v != null) v.Value = ResumeStats[i]; }
+                        var lp = rt.Players.Local.Player;
+                        try { File.WriteAllText(ExpectFile, lp != null ? V(lp.transform.position) : "0\t0\t0"); }
+                        catch (Exception e) { Fail("T28-resume", "cannot persist expectation: " + e.Message); }
+                        Line("T28 save & quit at " + (lp != null ? lp.transform.position.ToString() : "?"));
+                        rt.Saves.StartSaveQuit();
+                        if (!rt.Saves.Busy) { Fail("T28-save-quit", "save & quit did not start"); rt.Net.End("devtest rejoin"); }
+                    }
                     // the game process may restart on the way to the main menu: persist the test state
                     try
                     {
@@ -1187,7 +1339,6 @@ namespace MSCCoop.Dev
                         File.WriteAllText(Path.Combine(rt.SettingsDir, "devtest.txt"), "client-rejoin");
                     }
                     catch (Exception e) { Fail("T22-rejoin", "cannot persist test state: " + e.Message); }
-                    rt.Net.End("devtest rejoin");
                     step = 10; stepAt = Now + 3f;
                     break;
                 case "corrupt-var":

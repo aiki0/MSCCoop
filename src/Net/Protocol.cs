@@ -3,7 +3,7 @@ namespace MSCCoop.Net
     static class Protocol
     {
         /// <summary>Bump whenever wire format changes. Peers with different values refuse each other.</summary>
-        public const ushort Version = 3;
+        public const ushort Version = 4;
         public const int MaxPlayers = 4;
         public const int ChReliable = 0;
         public const int ChUnreliable = 1;
@@ -57,6 +57,12 @@ namespace MSCCoop.Net
         FsmVars = 72,
         FsmDigest = 73,     // any   authority's (address hash, value hash) of settled FSMs
         FsmResyncReq = 74,  // any   receiver asks the authority to resend these FSMs       // any   authoritative FSM variables + stable states (relayed by host)
+
+        // save & quit / resume
+        PlayerSave = 80,    // c->h  reason, player snapshot (periodic, leaving, host saving)
+        PlayerSaveAck = 81, // h->c  leaving client's state is stored
+        SaveQuit = 82,      // h->c  0 = send your state now, 1 = host saved and quits
+        PlayerRestore = 83, // h->c  has, snapshot: resume here after the initial sync
 
         // developer test harness
         Dev = 90,           // any   tab-separated test command

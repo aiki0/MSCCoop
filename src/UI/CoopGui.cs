@@ -12,6 +12,7 @@ namespace MSCCoop
         {
             rt = runtime;
             if (rt.InGame) rt.Players.OnGUI();
+            if (CanSaveQuit && rt.Saves.PauseMenuOpen) SaveQuitButton();
             if (!rt.ShowGui) return;
             window.height = 10; // auto-size
             window = GUILayout.Window(0x4D5343, window, Contents, "MSC Coop " + CoopRuntime.ModVersion + "  (F8)");
@@ -53,6 +54,7 @@ namespace MSCCoop
                                 "  (" + (fv.BytesSent / 1024) + " kt)");
                 GUILayout.Label("Autot: lähetetty " + rt.Vehicles.Sent + "  vastaanotettu " + rt.Vehicles.Received +
                                 "   NPC:t: " + rt.Npcs.Tracked + " (lähetetty " + rt.Npcs.Sent + ", saatu " + rt.Npcs.Applied + ")");
+                if (CanSaveQuit && GUILayout.Button(SaveQuitLabel)) rt.Saves.StartSaveQuit();
                 if (GUILayout.Button("Lopeta sessio")) net.End("Lopetit session.");
             }
 
@@ -61,6 +63,27 @@ namespace MSCCoop
                 DevDump.Run(rt.SettingsDir);
 
             GUI.DragWindow();
+        }
+
+        static bool CanSaveQuit
+        {
+            get { return rt.InGame && (rt.Net.IsHost || (rt.Net.IsClient && rt.Phase == ClientPhase.Playing)); }
+        }
+
+        static string SaveQuitLabel
+        {
+            get { return rt.Net.IsHost ? "Tallenna ja lopeta (kaikkien paikat talteen)" : "Tallenna ja lopeta (jatkat tästä kun liityt)"; }
+        }
+
+        static GUIStyle bigButton;
+
+        /// <summary>Shown on top of the game's ESC menu while in a co-op session.</summary>
+        static void SaveQuitButton()
+        {
+            if (bigButton == null) bigButton = new GUIStyle(GUI.skin.button) { fontSize = 18, fontStyle = FontStyle.Bold };
+            var r = new Rect(Screen.width / 2f - 220, 16, 440, 44);
+            if (rt.Saves.Busy) { GUI.Box(r, "Tallennetaan...", bigButton); return; }
+            if (GUI.Button(r, "Co-op: " + SaveQuitLabel, bigButton)) rt.Saves.StartSaveQuit();
         }
 
         static bool SaveSyncPending() { return Sync.SaveSync.RestorePending; }

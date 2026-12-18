@@ -107,7 +107,10 @@ namespace MSCCoop.Net
         {
             if (Active) return;
             Loopback = true;
-            LocalId = 1000 + (ulong)UnityEngine.Random.Range(1, 900000);
+            // stable per game copy, so a rejoining test client is the "same player" (resume tests)
+            uint h = 2166136261;
+            foreach (char c in Application.dataPath) h = (h ^ c) * 16777619u;
+            LocalId = 1000 + h % 900000;
             LocalName = "Pelaaja-" + (LocalId % 10000);
             udp = OpenUdp(0);
             HostId = LoopbackHostId;

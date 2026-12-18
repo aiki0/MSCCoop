@@ -12,7 +12,7 @@ namespace MSCCoop
     sealed class CoopRuntime : MonoBehaviour
     {
         public static CoopRuntime I;
-        public const string ModVersion = "0.5.0";
+        public const string ModVersion = "0.5.1";
 
         public Session Net;
         public ObjectSync Objs;
@@ -23,6 +23,7 @@ namespace MSCCoop
         public VehicleSync Vehicles;
         public NpcSync Npcs;
         public Ride Ride;
+        public PlayerSaves Saves;
         public Dev.DevTest Test;
         public string SettingsDir;
         public ClientPhase Phase;
@@ -58,6 +59,7 @@ namespace MSCCoop
             Vehicles = new VehicleSync(Net, Objs);
             Npcs = new NpcSync(Net);
             Ride = new Ride(Players.Local, Objs);
+            Saves = new PlayerSaves(this);
             FsmSync.Install();
             VehicleSync.Install();
 
@@ -103,6 +105,7 @@ namespace MSCCoop
             Vehicles.Reset();
             Npcs.Reset();
             if (Net.Active) Net.End("Palattiin päävalikkoon.");
+            Saves.Reset();
             SaveSync.RestoreIfPending();
             if (Net.PendingLobby.IsValid()) Net.RequestJoin(Net.PendingLobby);
         }
@@ -169,6 +172,7 @@ namespace MSCCoop
                 Guard("ride", () => Ride.Update(vehicle, Net.Active && synced, ShowGui));
                 // a passenger is reported like a driver (head relative to the vehicle), but never claims it
                 Guard("players", () => Players.Update(Objs, Ride.Active ? Ride.Vehicle : vehicle));
+                Guard("saves", Saves.Update);
             }
 
             if (Test != null) Guard("devtest", Test.Update);
@@ -230,6 +234,7 @@ namespace MSCCoop
             uploads.RemoveAll(u => u.To == p);
             Players.Remove(p.Id.m_SteamID);
             if (!Net.IsHost) return;
+            Saves.OnPeerLost(p);
             Objs.ReclaimFrom(p.Id.m_SteamID);
             var w = Net.Begin(Msg.PeerInfo);
             w.U64(p.Id.m_SteamID); w.Str(p.Name); w.Bool(false);
@@ -243,6 +248,7 @@ namespace MSCCoop
             uploads.Clear();
             download = null;
             Players.Clear();
+            Saves.Reset();
             lastHeld = lastVehicle = null;
             bool inHostWorld = phase == ClientPhase.Loading || phase == ClientPhase.Syncing || phase == ClientPhase.Playing;
             if (inHostWorld)
@@ -304,6 +310,7 @@ namespace MSCCoop
                     FsmVars.SendFull(from);
                     Npcs.SendFull(from);
                     from.Ready = true;
+                    Saves.OnPeerReady(from); // after the initial sync: resume where this SteamID left off
                     var info = Net.Begin(Msg.PeerInfo);
                     info.U64(from.Id.m_SteamID); info.Str(from.Name); info.Bool(true);
                     Net.Broadcast(info, true, from);
@@ -320,6 +327,7 @@ namespace MSCCoop
                 case Msg.FsmDigest: if (from.Ready) FsmVars.OnFsmDigest(from, r); break;
                 case Msg.FsmResyncReq: if (from.Ready) FsmVars.OnFsmResyncReq(from, r); break;
                 case Msg.VehState: if (from.Ready) Vehicles.OnVehState(from, r); break;
+                case Msg.PlayerSave: if (from.Ready) Saves.OnPlayerSave(from, r); break;
                 case Msg.Dev: if (Test != null) Test.OnDev(r.Str()); break;
             }
         }
@@ -379,6 +387,9 @@ namespace MSCCoop
                 case Msg.FsmResyncReq: if (Phase == ClientPhase.Playing) FsmVars.OnFsmResyncReq(from, r); break;
                 case Msg.VehState: if (Phase == ClientPhase.Playing) Vehicles.OnVehState(from, r); break;
                 case Msg.NpcStates: if (Phase == ClientPhase.Playing) Npcs.OnNpcStates(r); break;
+                case Msg.PlayerRestore: if (Phase == ClientPhase.Playing) Saves.OnPlayerRestore(r); break;
+                case Msg.PlayerSaveAck: Saves.OnSaveAck(); break;
+                case Msg.SaveQuit: if (InGame) Saves.OnSaveQuit(r); break;
                 case Msg.WorldVars: if (InGame) Vars.OnWorldVars(r); break;
                 case Msg.Dev: if (Test != null) Test.OnDev(r.Str()); break;
                 case Msg.PeerInfo:

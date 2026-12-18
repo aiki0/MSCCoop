@@ -13,9 +13,12 @@ namespace MSCCoop.Sync
     /// </summary>
     static class SaveSync
     {
-        static readonly string[] Files = { "defaultES2File.txt", "items.txt", "meshsave.txt", "graveyard.txt" };
+        public static readonly string[] Files = { "defaultES2File.txt", "items.txt", "meshsave.txt", "graveyard.txt" };
 
-        public static string SaveDir { get { return Application.persistentDataPath; } }
+        /// <summary>The game's save folder (the devtest points this and ES2 at a private copy).</summary>
+        public static string SaveDir { get { return saveDirOverride ?? Application.persistentDataPath; } }
+        static string saveDirOverride;
+        public static void OverrideSaveDir(string dir) { saveDirOverride = dir; }
         static string backupDir;
         static string MarkerPath { get { return Path.Combine(backupDir, "RESTORE_PENDING"); } }
 
@@ -74,7 +77,7 @@ namespace MSCCoop.Sync
                     if (File.Exists(dst)) File.Delete(dst);
                     if (File.Exists(src)) File.Copy(src, dst);
                 }
-                File.WriteAllText(MarkerPath, DateTime.Now.ToString("o"));
+                File.WriteAllText(MarkerPath, SaveDir); // restore goes back to this folder, whatever SaveDir is later
                 Log.Info("Own save backed up to " + backupDir);
             }
 
@@ -94,10 +97,12 @@ namespace MSCCoop.Sync
             if (!RestorePending) return;
             try
             {
+                string target = File.ReadAllText(MarkerPath).Trim();
+                if (!Directory.Exists(target)) target = SaveDir; // older marker: a timestamp
                 foreach (var f in Files)
                 {
                     string src = Path.Combine(backupDir, f);
-                    string dst = Path.Combine(SaveDir, f);
+                    string dst = Path.Combine(target, f);
                     if (File.Exists(src)) File.Copy(src, dst, true);
                     else if (File.Exists(dst)) File.Delete(dst);
                 }

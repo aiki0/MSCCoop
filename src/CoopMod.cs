@@ -27,6 +27,7 @@ namespace MSCCoop
             string dir = ModLoader.GetModSettingsFolder(this);
             Log.Init(dir);
             Sync.SaveSync.Init(dir);
+            Dev.DevTest.RedirectSaves(dir); // before the runtime restores any pending save backup
             var go = new GameObject("MSCCoop");
             var rt = go.AddComponent<CoopRuntime>();
             rt.SettingsDir = dir;

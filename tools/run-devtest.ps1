@@ -67,7 +67,7 @@ try {
         $d = "$g\My Summer Car - Claude$i"
         $settings = "$d\Mods\Config\Mod Settings\MSCCoop"
         New-Item -ItemType Directory -Force $settings | Out-Null
-        Remove-Item "$settings\devtest_report.txt", "$settings\coop_log.txt", "$settings\devtest_part1.txt" -ErrorAction SilentlyContinue
+        Remove-Item "$settings\devtest_report.txt", "$settings\coop_log.txt", "$settings\devtest_part1.txt", "$settings\devtest_expect.txt" -ErrorAction SilentlyContinue
         Set-Content -Path "$settings\devtest.txt" -Value ($(if ($i -eq 1) { 'host' } else { 'client' })) -Encoding ASCII
         $reports += "$settings\devtest_report.txt"
         $argline = "-screen-fullscreen 0 -screen-width 960 -screen-height 540 -logFile `"$d\output_log.txt`""
