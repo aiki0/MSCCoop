@@ -99,6 +99,20 @@ namespace MSCCoop.Sync
             return v;
         }
 
+        /// <summary>
+        /// Hinged car doors (Satsuma door "Use": Open bool + joint lock). The door body is simulated per
+        /// machine, so replaying the other side's open/close/lock states or forcing its "Open" value
+        /// leaves the local FSM out of step with the local joint and the door stays locked for good.
+        /// </summary>
+        public static bool IsLocalDoor(Fsm fsm)
+        {
+            var v = fsm.Variables;
+            if (v == null || v.FloatVariables == null) return false;
+            foreach (var f in v.FloatVariables)
+                if (f != null && (f.Name == "OpenLockJointTorque" || f.Name == "LockStrenght")) return true;
+            return false;
+        }
+
         static string RootName(Fsm fsm)
         {
             var go = fsm.GameObject;
@@ -310,6 +324,7 @@ namespace MSCCoop.Sync
         {
             if (!Ready) return;
             if (fsm.GameObject == null || ExcludedRoots.Contains(RootName(fsm))) return;
+            if (IsLocalDoor(fsm)) return;
             if (!CausedByLocalInput(fsm, t)) return;
             if (fsm.GetState(t.ToState) == null) return;
             if (!RateOk(fsm)) { Dropped++; return; }
@@ -456,6 +471,7 @@ namespace MSCCoop.Sync
                 Log.Dbg("FSM< missing " + a.ObjId + ":" + a.Path + " <" + a.FsmName + ">");
                 return;
             }
+            if (IsLocalDoor(pm.Fsm)) return; // peers on an older build may still send these
             Apply(pm.Fsm, fromState, evName, toState);
         }
 

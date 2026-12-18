@@ -50,6 +50,7 @@ namespace MSCCoop.Sync
         public static bool IsPerMachine(PlayMakerFSM pm)
         {
             string fn = pm.FsmName;
+            if (FsmSync.IsLocalDoor(pm.Fsm)) return true;
             if (fn.IndexOf("LOD", StringComparison.Ordinal) >= 0 || fn.IndexOf("Distance", StringComparison.OrdinalIgnoreCase) >= 0 ||
                 fn.IndexOf("Raycast", StringComparison.OrdinalIgnoreCase) >= 0) return true;
             foreach (var st in pm.FsmStates)
