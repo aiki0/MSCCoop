@@ -152,6 +152,36 @@ namespace MSCCoop.Sync
                 r.isKinematic = true;
                 forcedKinematic = true;
             }
+            HoldJoints();
+        }
+
+        // A followed car is moved kinematically: its bolted parts (joints with a break force) would be
+        // torn off by the teleport-like motion. Only the simulating owner may break them.
+        Joint[] heldJoints; float[] heldForce, heldTorque;
+
+        void HoldJoints()
+        {
+            if (Kind != ObjKind.Vehicle || Go == null || heldJoints != null) return;
+            heldJoints = Go.GetComponentsInChildren<Joint>(true);
+            heldForce = new float[heldJoints.Length]; heldTorque = new float[heldJoints.Length];
+            for (int i = 0; i < heldJoints.Length; i++)
+            {
+                var j = heldJoints[i];
+                heldForce[i] = j.breakForce; heldTorque[i] = j.breakTorque;
+                j.breakForce = Mathf.Infinity; j.breakTorque = Mathf.Infinity;
+            }
+        }
+
+        void ReleaseJoints()
+        {
+            if (heldJoints == null) return;
+            for (int i = 0; i < heldJoints.Length; i++)
+            {
+                var j = heldJoints[i];
+                if (j == null || float.IsInfinity(j.breakForce) == false) continue; // replaced / changed by the game
+                j.breakForce = heldForce[i]; j.breakTorque = heldTorque[i];
+            }
+            heldJoints = null;
         }
 
         /// <param name="settle">true: we are at an agreed rest pose, stop and sleep.
@@ -160,6 +190,7 @@ namespace MSCCoop.Sync
         {
             RemoteActive = false;
             Buf.Clear();
+            ReleaseJoints();
             var r = Rb;
             // Only restore if the game did not swap the rigidbody or re-parent the object
             // (part installed/detached) while we were following it - otherwise our saved flag is stale.

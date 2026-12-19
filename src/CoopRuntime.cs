@@ -12,7 +12,7 @@ namespace MSCCoop
     sealed class CoopRuntime : MonoBehaviour
     {
         public static CoopRuntime I;
-        public const string ModVersion = "0.5.2";
+        public const string ModVersion = "0.6.0";
 
         public Session Net;
         public ObjectSync Objs;
@@ -26,6 +26,7 @@ namespace MSCCoop
         public Ride Ride;
         public PlayerSaves Saves;
         public Dev.DevTest Test;
+        public Dev.WorldAudit Audit;
         public string SettingsDir;
         public ClientPhase Phase;
 
@@ -62,6 +63,7 @@ namespace MSCCoop
             Npcs = new NpcSync(Net);
             Ride = new Ride(Players.Local, Objs);
             Saves = new PlayerSaves(this);
+            Audit = new Dev.WorldAudit(this);
             FsmSync.Install();
             VehicleSync.Install();
 
@@ -107,6 +109,7 @@ namespace MSCCoop
             Hoists.Reset();
             Vehicles.Reset();
             Npcs.Reset();
+            Audit.Reset();
             if (Net.Active) Net.End("Palattiin päävalikkoon.");
             Saves.Reset();
             SaveSync.RestoreIfPending();
@@ -128,6 +131,7 @@ namespace MSCCoop
             Players.Local.ResetVehicleCache();
             Players.Local.Find();
             Objs.OnWorldLoaded();
+            Objs.LocalPlayer = Players.Local.Player != null ? Players.Local.Player.transform : null;
             Fsms.Reset();
             Vars.OnWorldLoaded();
             FsmVars.Reset();
@@ -179,6 +183,7 @@ namespace MSCCoop
                 // a passenger is reported like a driver (head relative to the vehicle), but never claims it
                 Guard("players", () => Players.Update(Objs, Ride.Active ? Ride.Vehicle : vehicle));
                 Guard("saves", Saves.Update);
+                if (synced) Guard("audit", Audit.Update);
             }
 
             if (Test != null) Guard("devtest", Test.Update);
@@ -337,6 +342,7 @@ namespace MSCCoop
                 case Msg.VehState: if (from.Ready) Vehicles.OnVehState(from, r); break;
                 case Msg.PlayerSave: if (from.Ready) Saves.OnPlayerSave(from, r); break;
                 case Msg.Dev: if (Test != null) Test.OnDev(r.Str()); break;
+                case Msg.AuditData: if (from.Ready) Audit.OnData(from, r); break;
             }
         }
 
@@ -401,6 +407,7 @@ namespace MSCCoop
                 case Msg.SaveQuit: if (InGame) Saves.OnSaveQuit(r); break;
                 case Msg.WorldVars: if (InGame) Vars.OnWorldVars(r); break;
                 case Msg.Dev: if (Test != null) Test.OnDev(r.Str()); break;
+                case Msg.AuditReq: if (Phase == ClientPhase.Playing) Audit.OnReq(r); break;
                 case Msg.PeerInfo:
                 {
                     ulong id = r.U64(); string name = r.Str(); bool joined = r.Bool();

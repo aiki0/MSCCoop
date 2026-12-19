@@ -68,8 +68,9 @@ namespace MSCCoop.Sync
         {
             foreach (var o in ById.Values) if (o.Alive && o.RemoteActive) o.LeaveRemote();
             ById.Clear(); byInstance.Clear(); pendingBinds.Clear();
+            breakingUntil.Clear();
             nextId = 1; WorldReady = false; initialSyncDone = false; ForceLocked.Clear();
-            Corrections = ResyncRequests = RejectedPackets = Spawned = 0;
+            Corrections = ResyncRequests = RejectedPackets = Spawned = StaleRemoved = 0;
         }
 
         // ================================================================ discovery
@@ -293,13 +294,32 @@ namespace MSCCoop.Sync
                 if (candByName.TryGetValue(b.Name, out l))
                 {
                     float best = loose ? float.MaxValue : (b.Kind == ObjKind.Vehicle ? 15f * 15f : b.Kind == ObjKind.Ai ? 60f * 60f : 3f * 3f);
+                    bool hostLoose = b.Path.IndexOf('/') < 0;
                     foreach (var c in l)
                     {
                         if (c == null || byInstance.ContainsKey(c.GetInstanceID())) continue;
+                        // a part lying loose on the host is not our copy that is still installed (or vice versa)
+                        if (b.Kind == ObjKind.Item && hostLoose != (c.transform.parent == null))
+                        {
+                            if (hostLoose && initialSyncDone) BreakOff(c, b);
+                            continue;
+                        }
                         float d = (c.transform.position - b.Pos).sqrMagnitude;
                         if (d < best) { best = d; go = c; }
                     }
                 }
+            }
+            if (go == null && b.Kind == ObjKind.Item && initialSyncDone && b.Path.IndexOf('/') < 0)
+            {
+                // came off on the host; our installed copy (jointed, not a candidate) is still on
+                foreach (var j in Object.FindObjectsOfType<Joint>())
+                    if (j != null && j.gameObject.name == b.Name && j.transform.parent != null && !byInstance.ContainsKey(j.gameObject.GetInstanceID())) { BreakOff(j.gameObject, b); break; }
+            }
+            // an installed part has no rigidbody (not a candidate): the exact hierarchy path still proves it
+            if (go == null && b.Kind == ObjKind.Item && b.Path.IndexOf('/') > 0)
+            {
+                var t = FsmSync.FindRootPath(b.Path);
+                if (t != null && t.name == b.Name && !byInstance.ContainsKey(t.gameObject.GetInstanceID())) go = t.gameObject;
             }
             if (go == null) return false;
 
@@ -599,7 +619,7 @@ namespace MSCCoop.Sync
                 if (!o.PendingClaim && !o.Locked && o != held && o != vehicle && o.IsMovingLocally())
                 {
                     var rb = o.Rb;
-                    if (rb.velocity.sqrMagnitude > 0.25f) Claim(o, false);
+                    if (rb.velocity.sqrMagnitude > 0.25f && CausedHere(o)) Claim(o, false);
                 }
                 else if (o.PendingClaim && now - o.ClaimSentAt > 3f)
                 {
@@ -612,6 +632,20 @@ namespace MSCCoop.Sync
                 nextDigest = now + 2f;
                 SendDigest();
             }
+        }
+
+        /// <summary>Local player whose actions can push things (contact claims happen only near it).</summary>
+        public Transform LocalPlayer;
+
+        /// <summary>
+        /// A parked car that starts moving far from the local player was not pushed by us: our copy
+        /// diverged (part installed on it, physics settling after load). Claiming it would make the
+        /// other machines follow our drift and their kinematic copy rips bolted parts off its joints.
+        /// </summary>
+        bool CausedHere(NetObj o)
+        {
+            if (o.Kind != ObjKind.Vehicle || LocalPlayer == null) return true;
+            return (o.Tr.position - LocalPlayer.position).sqrMagnitude < 15f * 15f;
         }
 
         void EnsureLocked(NetObj o, float now)
@@ -669,6 +703,8 @@ namespace MSCCoop.Sync
             {
                 var b = pendingBinds[i];
                 if (!b.Runtime || b.SpawnFailed || b.Kind != ObjKind.Item || now - b.RecvAt < SpawnGrace) continue;
+                float until;
+                if (breakingUntil.TryGetValue(b.Id, out until) && now < until) continue;
                 var tpl = FindTemplate(b.Name);
                 if (tpl == null)
                 {
@@ -678,6 +714,7 @@ namespace MSCCoop.Sync
                 }
                 var go = (GameObject)Object.Instantiate(tpl, b.Pos, b.Rot);
                 go.name = b.Name;
+                if (!go.activeSelf) go.SetActive(true);
                 var rb = go.GetComponent<Rigidbody>();
                 if (rb != null) { rb.isKinematic = false; rb.velocity = Vector3.zero; rb.angularVelocity = Vector3.zero; }
                 pendingBinds.RemoveAt(i);
@@ -721,7 +758,18 @@ namespace MSCCoop.Sync
                 if (o == null || !o.RemoteActive) score += 1;
                 if (score > bestScore) { bestScore = score; best = go; }
             }
-            return best;
+            if (best != null) return best;
+            // inside something closed (gift package, box): inactive, so not a candidate - any loose-able copy will do
+            foreach (var rb in Resources.FindObjectsOfTypeAll<Rigidbody>())
+            {
+                if (rb == null || rb.hideFlags != HideFlags.None || rb.gameObject.hideFlags != HideFlags.None) continue;
+                var go = rb.gameObject;
+                if (go.transform.root.gameObject.hideFlags != HideFlags.None || go.GetComponent<Joint>() != null) continue;
+                if (go.name != name && BareName(go.name) != bare) continue;
+                if (!go.CompareTag("PART") && !go.CompareTag("ITEM")) continue;
+                return go;
+            }
+            return null;
         }
 
         void ResolvePass(bool loose)
@@ -769,11 +817,76 @@ namespace MSCCoop.Sync
         public void OnInitialSyncDone()
         {
             initialSyncDone = true;
-            if (pendingBinds.Count == 0) return;
+            if (pendingBinds.Count == 0) { RemoveStale(); return; }
             int before = pendingBinds.Count;
             ResolvePass(true);
+            // what is still missing was created by the host after its last save (spawns, clones):
+            // our world will never make it by itself, so clone it now instead of after the grace period
+            for (int i = 0; i < pendingBinds.Count; i++)
+            {
+                var b = pendingBinds[i];
+                if (b.Kind != ObjKind.Item) continue;
+                b.Runtime = true; b.RecvAt = Now - SpawnGrace;
+                pendingBinds[i] = b;
+            }
+            SpawnMissing(); // templates may be among the stale objects removed next
             Log.Info("Loose bind pass resolved " + (before - pendingBinds.Count) + ", still unresolved " + pendingBinds.Count);
             foreach (var b in pendingBinds) Log.Dbg("  unresolved: " + b.Path);
+            RemoveStale();
+        }
+
+        public int StaleRemoved, BrokenOff;
+        readonly Dictionary<uint, float> breakingUntil = new Dictionary<uint, float>();
+
+        /// <summary>
+        /// The host's copy of a bolted part tore off its joint (crash, hard landing) and now lies loose;
+        /// ours is still on. Break our joint too: the game's own joint-break logic detaches it here,
+        /// and the next bind pass matches the loose copies.
+        /// </summary>
+        void BreakOff(GameObject part, BindInfo b)
+        {
+            if ((part.transform.position - b.Pos).sqrMagnitude > 4f * 4f) return; // a different part of that name
+            float until;
+            if (breakingUntil.TryGetValue(b.Id, out until) && Now < until) return;
+            // the part's own removal logic (unparents, frees the trigger, saves state); joints of a held
+            // (kinematic) car would never feel the force to break
+            PlayMakerFSM removal = null;
+            foreach (var pm in part.GetComponents<PlayMakerFSM>())
+                if (pm.FsmName == "Removal" && pm.Fsm.GetState("Remove part") != null) removal = pm;
+            if (removal != null) FsmSync.ForceState(removal.Fsm, "Remove part");
+            else
+            {
+                var joints = part.GetComponents<Joint>();
+                if (joints.Length == 0) return;
+                foreach (var j in joints) Object.Destroy(j);
+                part.transform.parent = null;
+            }
+            BrokenOff++;
+            breakingUntil[b.Id] = Now + 10f; // don't clone a copy while ours comes off
+            Log.Info("Breaking off " + PathOf(part.transform) + ": it came off on the host");
+        }
+
+        /// <summary>
+        /// Client, after the initial sync: loose items and props that exist in our copy of the save but
+        /// not in the host's world were used up / destroyed on the host after it saved (opened gift
+        /// package, eaten food, sold junk). Remove them so both worlds hold the same objects.
+        /// </summary>
+        void RemoveStale()
+        {
+            Collect(scanList);
+            foreach (var kv in scanList)
+            {
+                if (kv.Value != ObjKind.Item && kv.Value != ObjKind.Prop) continue;
+                var go = kv.Key;
+                if (go == null || byInstance.ContainsKey(go.GetInstanceID())) continue;
+                bool boundAbove = false; // e.g. a part inside a bound box: the box owns it
+                for (var t = go.transform.parent; t != null && !boundAbove; t = t.parent) boundAbove = byInstance.ContainsKey(t.gameObject.GetInstanceID());
+                if (boundAbove) continue;
+                Log.Dbg("Removing " + PathOf(go.transform) + " (not in the host's world)");
+                Object.Destroy(go);
+                StaleRemoved++;
+            }
+            if (StaleRemoved > 0) Log.Info("Removed " + StaleRemoved + " objects the host no longer has");
         }
 
         // ================================================================ reconciliation

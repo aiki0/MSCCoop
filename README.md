@@ -18,7 +18,7 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
    hostille erotuksena, ja host lisää ne. Toisen koneen toistamien tapahtumien rahavaikutusta ei lasketa kahdesti.
 8. **Uudelleenliittyminen:** liittyjä saa hostin nykytilan (objektit, FSM-arvot, NPC:t), ei pelkkää tallennusta.
 
-## Mitä toimii nyt (v0.5.2)
+## Mitä toimii nyt (v0.6.0)
 
 - Steam-lobby, kutsut ja liittyminen kaverilistasta
 - Tallennuksen siirto, varmuuskopio ja palautus
@@ -46,6 +46,12 @@ Sisältää tekoälyn kirjoittamaa koodia (Claude).
   pultit ja moottorin kiinnitys seuraavat nostimen omistajan FSM-arvoja (liitoksia rakentavia FSM:iä ei pakoteta
   suoraan tilaan, vaan ne kulkevat samat siirtymät itse)
 - Desync-tarkistus ja automaattinen korjaus
+- Koko maailman synkka (v0.6): FSM:ien tekstimuuttujat (hinnat, pulttien nimet ...), AI-autojen ja bussin FSM:t
+  (ovet, valot, matkustajat), auringon kierto (kaikki kellot näyttävät hostin aikaa). FSM:t, joissa on sekä
+  pelaajakohtaisia tiloja (etäisyys, raycast, kosketus) että yhteisiä, synkataan yhteiseltä osaltaan: esim. Unclen
+  tarina, talon ovi ja koputus kulkevat hostin mukaan, mutta "onko pelaaja lähellä" pysyy omalla koneella
+- Liittyessä poistetaan esineet, joita hostin maailmassa ei enää ole (avattu lahjapaketti, syöty ruoka), ja
+  kloonataan hostin uudet esineet heti. Hostilla irti revennyt osa (kolari) irtoaa myös muilla
 - Kehittäjädumppi FSM:istä (seuraavia vaiheita varten)
 - **Tallenna ja lopeta** (ESC-valikon yläreunassa, myös F8-ikkunassa): hostilla ajaa pelin oman tallennuksen
   (sama kuin vessassa/sängyssä) ja tallentaa jokaisen pelaajan sijainnin, auton/kyytipaikan ja omat tilat
@@ -86,6 +92,16 @@ näkymättömälle Windows-työpöydälle, ajaa ~35 synkkatestiä (esineet, osat
 FSM-arvot, desync-korjaus, asiakkaan ajama auto, kyydissä istuminen ja kärryn päällä seisominen,
 uudelleenliittyminen) ja palauttaa 0 vain jos kaikki menevät läpi. `-Visible` näyttää pelit normaalisti.
 Skripti käsittelee vain testikopioiden prosesseja, joten tavallinen peli voi olla samaan aikaan auki.
+
+### Maailmavertailu ja interaktiokierros
+
+F8-ikkunassa hostilla on nappi **Vertaa maailmat pelaajan kanssa (kehittäjälle)**: molemmat ottavat kuvan koko
+maailmasta (jäykät kappaleet, liikkuvat osat, aktiivisuus, jokaisen FSM:n tila ja muuttujat, jaetut globaalit),
+pelaaja lähettää omansa hostille ja host kirjoittaa erot tiedostoon `Mods/Config/Mod Settings/MSCCoop/audit_*.txt`
+juurittain ja luokittain. Perustellut poikkeukset (pelaajakohtaiset LOD/etäisyys/raycast-arvot, luurangon luut,
+renkaan pyörimiskulma, AI-autojen ajologiikka jne.) listataan omassa osiossaan syineen.
+Automaattitesti ajaa vertailun liittymisen jälkeen ja uudestaan "interaktiokierroksen" jälkeen, jossa pelaaja ja
+host klikkaavat kumpikin eri puolikkaan maailman interaktioista (`sweep_host.txt`, `sweep_client.txt`).
 
 ## Testaus (2 pelaajaa)
 

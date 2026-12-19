@@ -33,6 +33,8 @@ namespace MSCCoop.Sync
             public float RecvAt = -10, Rpm, Throttle, Brake, Steer;
             public int Gear;
             public float[] WheelAv, WheelSteer;
+            public float LastSentAv, LastSentAt; // dev diagnostics
+            public string LastRecv = "";
             public ushort Seq; public bool HasSeq;
             // sending
             public float NextSend;
@@ -153,6 +155,9 @@ namespace MSCCoop.Sync
             for (int i = 0; i < car.Wheels.Length; i++) byWheel[car.Wheels[i].GetInstanceID()] = new KeyValuePair<Car, int>(car, i);
         }
 
+        public static bool DevDiag;
+        public int CountWithId(uint id) { int n = 0; foreach (var c in cars) if (c.O.Id == id) n++; return n; }
+
         public Car Get(uint id)
         {
             foreach (var c in cars) if (c.O.Id == id) return c;
@@ -192,9 +197,11 @@ namespace MSCCoop.Sync
                 w.F32(c.Cc != null ? c.Cc.brake : 0f);
                 w.F32(c.Cc != null ? c.Cc.steering : 0f);
                 w.U8((byte)c.Wheels.Length);
+                c.LastSentAv = 0; c.LastSentAt = now;
                 for (int i = 0; i < c.Wheels.Length; i++)
                 {
                     var wh = c.Wheels[i];
+                    if (wh != null) c.LastSentAv += Mathf.Abs(wh.angularVelocity) / c.Wheels.Length;
                     w.F32(wh != null ? wh.angularVelocity : 0f);
                     w.F32(wh != null ? wh.steering : 0f);
                 }
@@ -222,6 +229,7 @@ namespace MSCCoop.Sync
             c.Seq = seq; c.HasSeq = true;
             c.Rpm = rpm; c.Gear = gear; c.Throttle = thr; c.Brake = brk; c.Steer = steer;
             for (int i = 0; i < n && i < c.WheelAv.Length; i++) { c.WheelAv[i] = av[i]; c.WheelSteer[i] = st[i]; }
+            if (DevDiag) { var sb = new System.Text.StringBuilder("seq=" + seq + " n=" + n + " len=" + c.WheelAv.Length + " av="); for (int i = 0; i < n; i++) sb.Append(av[i].ToString("F1")).Append(','); c.LastRecv = sb.ToString(); }
             c.RecvAt = Time.realtimeSinceStartup;
             Received++;
 

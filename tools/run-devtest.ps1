@@ -4,7 +4,7 @@
 # Waits for both devtest_report.txt files and exits 0 only if both report fail=0 and no [ERR] lines.
 # Usage: tools\run-devtest.ps1 [-Visible] [-TimeoutSec 600] [-NoBuild]
 #   -Visible  launch on the normal desktop instead (to watch the run)
-param([switch]$Visible, [int]$TimeoutSec = 600, [switch]$NoBuild)
+param([switch]$Visible, [int]$TimeoutSec = 1000, [switch]$NoBuild)
 $ErrorActionPreference = 'Stop'
 $g = "C:\Program Files (x86)\Steam\steamapps\common"
 $repo = Split-Path -Parent $PSScriptRoot

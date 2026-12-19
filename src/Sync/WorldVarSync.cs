@@ -25,13 +25,18 @@ namespace MSCCoop.Sync
 
         sealed class Mirror
         {
-            public string Object, Fsm, RefreshState; public bool SyncState;
+            public string Object, Fsm, RefreshState, Parent; public bool SyncState, SyncRotation;
             public PlayMakerFSM Pm;
         }
         readonly List<Mirror> mirrors = new List<Mirror>
         {
             new Mirror { Object = "SUN", Fsm = "Color", RefreshState = "State 1" },
             new Mirror { Object = "Clouds", Fsm = "Weather", SyncState = true },
+            // the sun pivot turns by itself from the save's time: a client that joins later would run
+            // behind forever, and every clock (wall clocks, car clock, TimeRotation* globals) reads it
+            new Mirror { Object = "Pivot", Parent = "SUN", Fsm = "Rotation", SyncRotation = true },
+            // hour states and minutes of the clock (the per-frame minutes are too noisy for FSM var sync)
+            new Mirror { Object = "SUN", Fsm = "Clock", SyncState = true },
         };
         static MethodInfo switchState = typeof(Fsm).GetMethod("SwitchState", BindingFlags.Instance | BindingFlags.NonPublic);
 
@@ -121,7 +126,8 @@ namespace MSCCoop.Sync
             {
                 if (pm == null || pm.hideFlags != HideFlags.None) continue;
                 foreach (var m in mirrors)
-                    if (m.Pm == null && pm.FsmName == m.Fsm && pm.gameObject.name == m.Object) m.Pm = pm;
+                    if (m.Pm == null && pm.FsmName == m.Fsm && pm.gameObject.name == m.Object &&
+                        (m.Parent == null || (pm.transform.parent != null && pm.transform.parent.name == m.Parent))) m.Pm = pm;
             }
             foreach (var m in mirrors) Log.Info("Mirror " + m.Object + "/" + m.Fsm + ": " + (m.Pm != null ? "found" : "NOT FOUND"));
         }
@@ -169,6 +175,11 @@ namespace MSCCoop.Sync
                 foreach (var v in vars.IntVariables) count += Put(w, full, scope, v.Name, 1, v.Value.ToString(), () => { w.U32((uint)v.Value); });
                 foreach (var v in vars.BoolVariables) count += Put(w, full, scope, v.Name, 2, v.Value ? "1" : "0", () => { w.Bool(v.Value); });
                 if (m.SyncState) count += Put(w, full, scope, "", 4, m.Pm.ActiveStateName, () => { w.Str(m.Pm.ActiveStateName); });
+                if (m.SyncRotation)
+                {
+                    var q = m.Pm.transform.localRotation;
+                    count += Put(w, full, scope, "", 5, q.ToString("F4"), () => { w.F32(q.x); w.F32(q.y); w.F32(q.z); w.F32(q.w); });
+                }
             }
             if (count == 0) return;
             // patch count
@@ -234,6 +245,12 @@ namespace MSCCoop.Sync
                             var st = m.Pm.Fsm.GetState(state);
                             if (st != null) { switchState.Invoke(m.Pm.Fsm, new object[] { st }); MirrorsApplied++; }
                         }
+                        break;
+                    }
+                    case 5:
+                    {
+                        var q = new Quaternion(r.F32(), r.F32(), r.F32(), r.F32());
+                        if (m != null && m.Pm != null) { m.Pm.transform.localRotation = q; MirrorsApplied++; }
                         break;
                     }
                     default: throw new InvalidOperationException("bad var type " + type);

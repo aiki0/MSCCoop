@@ -182,8 +182,12 @@ namespace MSCCoop.Dev
         }
         Action lateOnce; // runs once after the ride system placed the player this frame
 
+        float lastFrameAt;
         public void Update()
         {
+            float rnow = Time.realtimeSinceStartup;
+            if (lastFrameAt > 0 && rnow - lastFrameAt > 0.4f) Log.Info("[devtest] hitch " + (rnow - lastFrameAt).ToString("F2") + " s");
+            lastFrameAt = rnow;
             for (int i = frames.Count - 1; i >= 0; i--)
             {
                 bool keep;
@@ -274,13 +278,60 @@ namespace MSCCoop.Dev
                     if (awayItem != null && awayItem.Alive)
                         SendDev("expect-pos\t" + awayItem.Id + "\t" + V(awayItem.Tr.position) + "\tT22-world-after-rejoin");
                     else Fail("T22-world-after-rejoin", "no item moved");
-                    step = 8; stepAt = Now + 6f;
+                    step = 20; stepAt = Now + 6f;
+                    break;
+                // ---- world audit: baseline diff, interaction sweep on both machines, diff again
+                case 20:
+                {
+                    sentBeforeAudit = rt.Fsms.Sent;
+                    var head = rt.Players.Local.Head;
+                    var pl = rt.Players.Local.Player;
+                    // same LOD / distance-activated objects on both machines: stand next to each other
+                    if (pl != null) SendDev("goto@" + V(pl.transform.position + pl.transform.right * 1.5f));
+                    step = 21; stepAt = Now + 8f;
+                    break;
+                }
+                case 21:
+                    auditDone = false;
+                    rt.Audit.Begin("baseline", res => { auditDone = true; Line("AUDIT baseline " + res.Summary); auditBaseline = res; });
+                    step = 22;
+                    break;
+                case 22:
+                    if (!auditDone) return;
+                    SendDev("sweep");
+                    clientSweepDone = false; clientDeadline = Now + 240f;
+                    step = 23;
+                    break;
+                case 23:
+                    if (!clientSweepDone && Now < clientDeadline) return;
+                    if (!clientSweepDone) Fail("sweep-client", "client never finished its sweep");
+                    sweep = InteractionSweep.Build(rt, 1);
+                    Line("host sweep: " + sweep.Candidates + " interaction FSMs");
+                    step = 24;
+                    break;
+                case 24:
+                    sweep.Update(6);
+                    if (!sweep.Done) return;
+                    Line("SWEEP host " + sweep.Summary());
+                    sweep.WriteLog("sweep_host.txt");
+                    step = 25; stepAt = Now + 25f; // let state, vars and digests settle
+                    break;
+                case 25:
+                    auditDone = false;
+                    rt.Audit.Begin("after-sweep", res => { auditDone = true; Line("AUDIT after-sweep " + res.Summary); auditAfter = res; });
+                    step = 26;
+                    break;
+                case 26:
+                    if (!auditDone) return;
+                    if (auditBaseline != null && auditAfter != null)
+                        Line("INFO audit unexpected diffs: baseline " + auditBaseline.Unexpected + " -> after sweep " + auditAfter.Unexpected);
+                    step = 8;
                     break;
                 case 8:
                     Line("FSM stats: sent " + rt.Fsms.Sent + " applied " + rt.Fsms.Applied + " fallback " + rt.Fsms.Fallbacks + " missing " + rt.Fsms.Missing);
                     Line("Obj stats: corrections " + rt.Objs.Corrections + " resyncReq " + rt.Objs.ResyncRequests + " rejected " + rt.Objs.RejectedPackets);
                     // nobody touched anything except the scripted test: background clocks must not leak
-                    Check("no-spurious-fsm", rt.Fsms.Sent <= 9, "sent=" + rt.Fsms.Sent);
+                    Check("no-spurious-fsm", sentBeforeAudit <= 9, "sent before the sweep=" + sentBeforeAudit);
                     Check("T17-no-reject-storm", rt.Objs.RejectedPackets < 20, "rejected=" + rt.Objs.RejectedPackets);
                     // T30: host "save & quit" (client logs its stats now and must be told why the session ends)
                     SendDev("prep-host-savequit");
@@ -347,6 +398,11 @@ namespace MSCCoop.Dev
             Check("T28-resume-stats", bad.Count == 0, bad.Count == 0 ? ResumeStatNames.Length + " stats restored" : string.Join(", ", bad.ToArray()));
         }
 
+        int sentBeforeAudit = -1;
+        bool auditDone, clientSweepDone;
+        WorldAudit.Result auditBaseline, auditAfter;
+        InteractionSweep sweep;
+
         void ClientSteps()
         {
             switch (step)
@@ -396,12 +452,12 @@ namespace MSCCoop.Dev
                     break;
                 case 12:
                     if (rt.Saves.RestoreApplied) { stepAt = Now + 1.5f; step = 13; return; }
-                    if (Now > resumeDeadline) { Fail("T28-resume", "no stored state applied after rejoin"); step = 4; stepAt = Now + 200f; return; }
+                    if (Now > resumeDeadline) { Fail("T28-resume", "no stored state applied after rejoin"); step = 4; stepAt = Now + 600f; return; }
                     stepAt = Now + 0.5f;
                     break;
                 case 13:
                     CheckResume();
-                    step = 4; stepAt = Now + 200f;
+                    step = 4; stepAt = Now + 600f;
                     break;
             }
         }
@@ -483,7 +539,7 @@ namespace MSCCoop.Dev
             Check("fsm-address-roundtrip", addrFail == 0, "ok=" + addrOk + " fail=" + addrFail);
             foreach (var f in failSamples) Line("  addr-fail: " + f);
 
-            Check("mirrors", rt.Vars.MirrorsFound == 2, "found=" + rt.Vars.MirrorsFound);
+            Check("mirrors", rt.Vars.MirrorsFound == 4, "found=" + rt.Vars.MirrorsFound);
             var shared = new List<string>(); var priv = new List<string>();
             var g = PlayMakerGlobals.Instance.Variables;
             foreach (var v in g.FloatVariables) (WorldVarSync.IsShared(v.Name) ? shared : priv).Add(v.Name);
@@ -1027,7 +1083,8 @@ namespace MSCCoop.Dev
             rt.Objs.ForceLocked.Add(sat.Id);
             rt.Objs.Claim(sat, true);
             Line("T17 client claims SATSUMA " + sat.Id);
-            After(1.5f, () =>
+            // the host refuses while its own copy still settles from T12 (owner activity grace); the claim retries every second
+            After(3f, () =>
             {
                 Check("T17-claim", sat.Owner == rt.Net.LocalId && sat.Locked, "owner=" + sat.Owner + " locked=" + sat.Locked);
                 var rb = sat.Rb; Vector3 dir = -sat.Tr.forward;
@@ -1283,7 +1340,8 @@ namespace MSCCoop.Dev
             After(1.8f, () =>
             {
                 float spin = AvgWheelSpin(car);
-                Line("T12 host wheel spin " + spin.ToString("F2") + " rad/s, moving=" + sat.IsMovingLocally());
+                Line("T12 host wheel spin " + spin.ToString("F2") + " rad/s, moving=" + sat.IsMovingLocally() + " wheels=" + car.Wheels.Length +
+                     " lastSent=" + car.LastSentAv.ToString("F2") + " sentAgo=" + (Time.realtimeSinceStartup - car.LastSentAt).ToString("F2") + " owner=" + sat.Owner);
                 SendDev("expect-wheels@" + sat.Id + "@" + spin.ToString("R"));
             });
             After(10f, () => SendDev("expect-pos@" + sat.Id + "@" + V(sat.Tr.position) + "@T12-car-pose"));
@@ -1571,6 +1629,29 @@ namespace MSCCoop.Dev
                     Finish();
                     break;
                 case "busy": busy.Add(uint.Parse(p[1])); break;
+                case "goto":
+                {
+                    var pl = rt.Players.Local.Player;
+                    if (pl != null) pl.transform.position = new Vector3(float.Parse(p[1]), float.Parse(p[2]), float.Parse(p[3]));
+                    Line("INFO client moved next to the host for the audit");
+                    break;
+                }
+                case "sweep":
+                {
+                    var sw = InteractionSweep.Build(rt, 0);
+                    Line("client sweep: " + sw.Candidates + " interaction FSMs");
+                    frames.Add(() =>
+                    {
+                        sw.Update(6);
+                        if (!sw.Done) return true;
+                        Line("SWEEP client " + sw.Summary());
+                        sw.WriteLog("sweep_client.txt");
+                        SendDev("sweep-done");
+                        return false;
+                    });
+                    break;
+                }
+                case "sweep-done": clientSweepDone = true; break;
                 case "client-drive": ClientDriveTests(); break;
                 case "client-present": ClientPresentTest(); break;
                 case "client-money": ClientMoneyTest(); break;
@@ -1640,7 +1721,7 @@ namespace MSCCoop.Dev
                 {
                     RemotePlayer rp = null; foreach (var r in rt.Players.Remote.Values) rp = r;
                     if (rp == null || rp.Body == null) { Fail("T11-walk-anim", "no avatar body"); break; }
-                    Check("T11-walk-anim", rp.Body.Speed > 0.5f, "avatar speed " + rp.Body.Speed.ToString("F2") + " m/s");
+                    Check("T11-walk-anim", rp.Body.Speed > 0.5f, "avatar speed " + rp.Body.Speed.ToString("F2") + " m/s veh=" + rp.VehicleId + " recvAgo=" + (Time.realtimeSinceStartup - rp.LastRecv).ToString("F2") + " dt=" + Time.deltaTime.ToString("F3"));
                     Shot(rp, "avatar_walking_live.png", Vector3.right);
                     break;
                 }
@@ -1648,9 +1729,24 @@ namespace MSCCoop.Dev
                 {
                     var car = rt.Vehicles.Get(uint.Parse(p[1]));
                     float want = float.Parse(p[2]);
-                    float here = AvgWheelSpin(car);
-                    Check(p.Length > 3 ? p[3] : "T12-wheel-spin", car != null && want > 0.5f && Mathf.Abs(here - want) < Mathf.Max(1f, want * 0.5f),
-                          "here=" + here.ToString("F2") + " host=" + want.ToString("F2") + " rad/s");
+                    string name = p.Length > 3 ? p[3] : "T12-wheel-spin";
+                    // read after the sync's LateUpdate: the game's own scripts rewrite wheels during Update
+                    // the host's value and ours are sampled at different frames: watch a moment (the host keeps pushing)
+                    VehicleSync.DevDiag = true;
+                    int tries = 0;
+                    Action probe = null;
+                    probe = () =>
+                    {
+                        float here = AvgWheelSpin(car);
+                        bool ok = car != null && want > 0.5f && Mathf.Abs(here - want) < Mathf.Max(1f, want * 0.5f);
+                        if (!ok && ++tries < 60) { lateOnce += probe; return; }
+                        float recv = 0; if (car != null) foreach (var av in car.WheelAv) recv += Mathf.Abs(av);
+                        Check(name, ok, "here=" + here.ToString("F2") + " host=" + want.ToString("F2") + " rad/s frames=" + tries +
+                              (car != null ? " received=" + (car.WheelAv.Length > 0 ? recv / car.WheelAv.Length : 0).ToString("F2") +
+                               " age=" + (Now - car.RecvAt).ToString("F2") + " owner=" + car.O.Owner + " cars=" + rt.Vehicles.CountWithId(car.O.Id) +
+                               " alive=" + car.O.Alive + " last " + car.LastRecv : ""));
+                    };
+                    lateOnce += probe;
                     break;
                 }
                 case "expect-ai":
@@ -1693,7 +1789,7 @@ namespace MSCCoop.Dev
                     var car = rt.Vehicles.Get(uint.Parse(p[1]));
                     float want = float.Parse(p[2]);
                     if (car == null || car.Dt == null) { Fail("T10-remote-rpm", "car not found here"); break; }
-                    Check("T10-remote-rpm", Mathf.Abs(car.Dt.rpm - want) < 50f, "here=" + car.Dt.rpm.ToString("F0") + " host=" + p[2] +
+                    lateOnce += () => Check("T10-remote-rpm", Mathf.Abs(car.Dt.rpm - want) < 50f, "here=" + car.Dt.rpm.ToString("F0") + " host=" + p[2] +
                           " received=" + rt.Vehicles.Received + " carRpm=" + car.Rpm + " age=" + (Now - car.RecvAt).ToString("F2") +
                           " owner=" + car.O.Owner + " me=" + rt.Net.LocalId + " dtEnabled=" + car.Dt.enabled);
                     break;

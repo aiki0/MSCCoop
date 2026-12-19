@@ -7,6 +7,7 @@ namespace MSCCoop
     {
         static Rect window = new Rect(20, 20, 360, 10);
         static CoopRuntime rt;
+        static string auditResult;
 
         public static void Draw(CoopRuntime runtime)
         {
@@ -61,6 +62,10 @@ namespace MSCCoop
             GUILayout.Space(6);
             if (rt.InGame && GUILayout.Button("Dumppaa pelimaailma (kehittäjälle)"))
                 DevDump.Run(rt.SettingsDir);
+            if (rt.InGame && rt.Net.IsHost && rt.Net.Peers.Count > 0 && !rt.Audit.Busy &&
+                GUILayout.Button("Vertaa maailmat pelaajan kanssa (kehittäjälle)"))
+                rt.Audit.Begin("manual", res => auditResult = res.Summary + (res.Path != null ? "\n" + res.Path : ""));
+            if (auditResult != null) GUILayout.Label(auditResult);
 
             GUI.DragWindow();
         }

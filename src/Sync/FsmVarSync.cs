@@ -26,14 +26,14 @@ namespace MSCCoop.Sync
         // per-machine or handled elsewhere (time/weather mirrors, AI traffic & NPCs)
         static readonly HashSet<string> SkipRoots = new HashSet<string>
         {
-            "PLAYER", "GUI", "Systems", "MSCCoop", "TRAFFIC", "HUMANS", "NPC_CARS", "SUN", "Clouds"
+            "PLAYER", "GUI", "Systems", "MSCCoop", "HUMANS", "SUN", "Clouds"
         };
 
         sealed class Tracked
         {
             public PlayMakerFSM Pm;
-            public FsmFloat[] F; public FsmInt[] I; public FsmBool[] B;
-            public float[] LF; public int[] LI; public bool[] LB;
+            public FsmFloat[] F; public FsmInt[] I; public FsmBool[] B; public FsmString[] S;
+            public float[] LF; public int[] LI; public bool[] LB; public string[] LS;
             public string SeenState; public float StateSince; public string SentState;
             public float NextCheck;
             public uint Key; public float KeyAt = -100;  // address hash, refreshed (anchors change)
@@ -41,6 +41,65 @@ namespace MSCCoop.Sync
             public int Mismatch;                         // receiver: consecutive digest mismatches
             public bool PerMachine;                      // depends on the local player (distance, LOD, raycast ...)
             public bool NoForce;                         // states build joints: values sync, states follow by themselves
+            public HashSet<string> LocalStates;          // player-relative states of a partly per-machine FSM
+            public bool Unanalyzed;                      // actions not loadable yet: per machine until analysed
+        }
+
+        /// <summary>Player-relative parts of an FSM: states with distance / raycast / trigger / camera actions
+        /// and the variables those actions write. The rest of the FSM (story stage, door open, counters) is shared.</summary>
+        public sealed class LocalParts
+        {
+            public int Kind; public bool Analyzed;
+            public readonly HashSet<string> States = new HashSet<string>();
+            public readonly HashSet<string> Vars = new HashSet<string>();
+        }
+        static readonly Dictionary<int, LocalParts> partsCache = new Dictionary<int, LocalParts>();
+
+        public static LocalParts PartsOf(PlayMakerFSM pm)
+        {
+            LocalParts p;
+            int id = pm.GetInstanceID();
+            if (partsCache.TryGetValue(id, out p) && (p.Kind != 2 || p.Analyzed)) return p;
+            // an FSM that never ran has no action instances: reading them throws (slow in Mono), so wait until it ran
+            if (p != null && !pm.Fsm.Initialized) return p;
+            p = new LocalParts { Kind = PerMachineKind(pm) };
+            if (p.Kind == 2 && pm.Fsm.Initialized)
+            {
+                try
+                {
+                    foreach (var st in pm.FsmStates)
+                    {
+                        if (!IsPlayerRelativeState(st)) continue;
+                        p.States.Add(st.Name);
+                        foreach (var a in st.Actions)
+                        {
+                            if (a == null || !IsPlayerRelativeAction(a.GetType().Name)) continue;
+                            foreach (var f in a.GetType().GetFields(BindingFlags.Instance | BindingFlags.Public))
+                                AddVarNames(f.GetValue(a), p.Vars);
+                        }
+                    }
+                    p.Analyzed = true;
+                }
+                catch (Exception) { p.Vars.Clear(); p.States.Clear(); } // never initialised: try again later
+            }
+            partsCache[id] = p;
+            return p;
+        }
+
+        static void AddVarNames(object v, HashSet<string> into)
+        {
+            var nv = v as NamedVariable;
+            if (nv != null) { if (nv.UseVariable && !string.IsNullOrEmpty(nv.Name)) into.Add(nv.Name); return; }
+            var arr = v as Array;
+            if (arr != null) foreach (var e in arr) { var n = e as NamedVariable; if (n != null && n.UseVariable && !string.IsNullOrEmpty(n.Name)) into.Add(n.Name); }
+        }
+
+        static T[] Without<T>(T[] all, HashSet<string> names) where T : NamedVariable
+        {
+            if (names.Count == 0) return all;
+            var l = new List<T>();
+            foreach (var x in all) if (!names.Contains(x.Name)) l.Add(x);
+            return l.ToArray();
         }
 
         /// <summary>
@@ -48,19 +107,24 @@ namespace MSCCoop.Sync
         /// trigger zones) must stay per machine: forcing the host's values would hide objects next to
         /// the client or switch things on far away from it.
         /// </summary>
-        public static bool IsPerMachine(PlayMakerFSM pm)
+        public static bool IsPerMachine(PlayMakerFSM pm) { return PerMachineKind(pm) != 0; }
+
+        /// <summary>0: shared. 1: per machine by name (LOD, distance, raycast) or a local hinged door.
+        /// 2: some state uses a player-relative action (distance, raycast, trigger, collision, camera).</summary>
+        public static int PerMachineKind(PlayMakerFSM pm)
         {
             string fn = pm.FsmName;
-            if (FsmSync.IsLocalDoor(pm.Fsm)) return true;
+            if (FsmSync.IsLocalDoor(pm.Fsm)) return 1;
             if (fn.IndexOf("LOD", StringComparison.Ordinal) >= 0 || fn.IndexOf("Distance", StringComparison.OrdinalIgnoreCase) >= 0 ||
-                fn.IndexOf("Raycast", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+                fn.IndexOf("Raycast", StringComparison.OrdinalIgnoreCase) >= 0) return 1;
             foreach (var st in pm.FsmStates)
-                foreach (var n in ActionTypeNames(st))
-                {
-                    if (n.IndexOf("Distance", StringComparison.Ordinal) >= 0 || n.IndexOf("Raycast", StringComparison.Ordinal) >= 0 ||
-                        n.EndsWith("TriggerEvent") || n.EndsWith("CollisionEvent") || n.EndsWith("GetMainCamera"))
-                        return true;
-                }
+                if (IsPlayerRelativeState(st)) return 2;
+            return 0;
+        }
+
+        public static bool IsPlayerRelativeState(FsmState st)
+        {
+            foreach (var n in ActionTypeNames(st)) if (IsPlayerRelativeAction(n)) return true;
             return false;
         }
 
@@ -77,13 +141,19 @@ namespace MSCCoop.Sync
             return false;
         }
 
+        static bool IsPlayerRelativeAction(string n)
+        {
+            return n.IndexOf("Distance", StringComparison.Ordinal) >= 0 || n.IndexOf("Raycast", StringComparison.Ordinal) >= 0 ||
+                   n.EndsWith("TriggerEvent") || n.EndsWith("CollisionEvent") || n.EndsWith("GetMainCamera");
+        }
+
         // Action type names straight from the serialized ActionData: no action objects are created
         // (instantiating the actions of ~6,600 FSMs at once stalls the game for seconds).
         static FieldInfo actionNamesField;
         static bool actionNamesSearched;
         static readonly string[] NoNames = new string[0];
 
-        static IEnumerable<string> ActionTypeNames(FsmState st)
+        internal static IEnumerable<string> ActionTypeNames(FsmState st)
         {
             object data = st.ActionData;
             if (data == null) return NoNames;
@@ -130,7 +200,7 @@ namespace MSCCoop.Sync
 
         public FsmVarSync(Session session, ObjectSync objectSync, FsmSync fsmSync) { s = session; objs = objectSync; fsms = fsmSync; }
 
-        public void Reset() { list.Clear(); byPm.Clear(); byKey.Clear(); cursor = 0; digestCursor = 0; outBuf.Reset(); outCount = 0; nextRebuild = 0; MissingSamples.Clear(); }
+        public void Reset() { partsCache.Clear(); list.Clear(); byPm.Clear(); byKey.Clear(); cursor = 0; digestCursor = 0; outBuf.Reset(); outCount = 0; nextRebuild = 0; MissingSamples.Clear(); }
 
         // ------------------------------------------------------------ index
 
@@ -150,19 +220,33 @@ namespace MSCCoop.Sync
                 if (Skip(pm) || pm.transform.root.gameObject.hideFlags != HideFlags.None) continue;
                 int key = pm.GetInstanceID();
                 seen.Add(key);
-                if (byPm.ContainsKey(key)) continue;
+                Tracked old;
+                if (byPm.TryGetValue(key, out old))
+                {
+                    if (!old.Unanalyzed || !PartsOf(pm).Analyzed) continue;
+                    list.Remove(old); byPm.Remove(key); // its actions are loaded now: track its shared part
+                }
                 var v = pm.FsmVariables;
+                var parts = PartsOf(pm);
                 var t = new Tracked
                 {
-                    Pm = pm, F = v.FloatVariables, I = v.IntVariables, B = v.BoolVariables,
+                    Pm = pm, F = v.FloatVariables, I = v.IntVariables, B = v.BoolVariables, S = SharedStrings(v.StringVariables),
                     SeenState = pm.ActiveStateName, StateSince = Time.realtimeSinceStartup, SentState = pm.ActiveStateName
                 };
-                t.PerMachine = IsPerMachine(pm);
                 t.NoForce = BuildsJoints(pm);
+                t.PerMachine = parts.Kind == 1 || (parts.Kind == 2 && !parts.Analyzed);
+                t.Unanalyzed = parts.Kind == 2 && !parts.Analyzed;
+                if (parts.Kind == 2 && parts.Analyzed)
+                {
+                    t.LocalStates = parts.States;
+                    t.F = Without(t.F, parts.Vars); t.I = Without(t.I, parts.Vars); t.B = Without(t.B, parts.Vars); t.S = Without(t.S, parts.Vars);
+                }
                 t.LF = new float[t.F.Length]; t.LI = new int[t.I.Length]; t.LB = new bool[t.B.Length];
                 for (int i = 0; i < t.F.Length; i++) t.LF[i] = t.F[i].Value;
                 for (int i = 0; i < t.I.Length; i++) t.LI[i] = t.I[i].Value;
                 for (int i = 0; i < t.B.Length; i++) t.LB[i] = t.B[i].Value;
+                t.LS = new string[t.S.Length];
+                for (int i = 0; i < t.S.Length; i++) t.LS[i] = t.S[i].Value;
                 list.Add(t);
                 byPm[key] = t;
             }
@@ -174,7 +258,7 @@ namespace MSCCoop.Sync
                     list.RemoveAt(i);
                 }
             VarsTracked = 0; PerMachineFsms = 0;
-            foreach (var t in list) { if (t.PerMachine) PerMachineFsms++; else VarsTracked += t.F.Length + t.I.Length + t.B.Length; }
+            foreach (var t in list) { if (t.PerMachine) PerMachineFsms++; else VarsTracked += t.F.Length + t.I.Length + t.B.Length + t.S.Length; }
             // addresses change (new objects, parts installed/removed): key everything again lazily
             byKey.Clear();
             foreach (var t in list) t.KeyAt = -100;
@@ -197,7 +281,13 @@ namespace MSCCoop.Sync
         {
             if (!s.Active) return;
             float now = Time.realtimeSinceStartup;
-            if (now >= nextRebuild) { nextRebuild = now + 10f; Rebuild(); }
+            if (now >= nextRebuild)
+            {
+                nextRebuild = now + 10f;
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                Rebuild();
+                if (sw.ElapsedMilliseconds > 200) Log.Warn("FSM var rebuild took " + sw.ElapsedMilliseconds + " ms");
+            }
             if (list.Count == 0) return;
 
             int slice = Mathf.Max(1, list.Count / 25);
@@ -241,6 +331,7 @@ namespace MSCCoop.Sync
                 }
                 foreach (var i in t.I) h = (h ^ (uint)i.Value) * 16777619u;
                 foreach (var b in t.B) h = (h ^ (b.Value ? 1u : 2u)) * 16777619u;
+                foreach (var x in t.S) { string v = x.Value ?? ""; if (IsMachinePath(v)) continue; foreach (char c in v) h = (h ^ c) * 16777619u; h = (h ^ 0xFFu) * 16777619u; }
                 return h;
             }
         }
@@ -257,7 +348,7 @@ namespace MSCCoop.Sync
             {
                 if (digestCursor >= list.Count) digestCursor = 0;
                 var t = list[digestCursor++]; scanned++;
-                if (t.Pm == null || t.PerMachine || t.F.Length + t.I.Length + t.B.Length == 0) continue;
+                if (t.Pm == null || t.PerMachine || t.F.Length + t.I.Length + t.B.Length + t.S.Length == 0) continue;
                 if (now - t.LastChange < SettledFor) continue;           // still moving: deltas cover it
                 if (Authority(t.Pm) != s.LocalId) continue;
                 w.U32(KeyOf(t, now)); w.U32(ValueHash(t));
@@ -381,10 +472,19 @@ namespace MSCCoop.Sync
                 if (!full && v == t.LB[i]) continue;
                 rec.Str(t.B[i].Name); rec.U8(2); rec.Bool(v); if (!full) t.LB[i] = v; n++;
             }
+            for (int i = 0; i < t.S.Length; i++)
+            {
+                string v = t.S[i].Value ?? "";
+                if (!full && v == t.LS[i]) continue;
+                if (!full) t.LS[i] = v;
+                if (IsMachinePath(v)) continue; // install folder / file URL: differs per machine by nature
+                rec.Str(t.S[i].Name); rec.U8(3); rec.Str(v); n++;
+            }
             string state = "";
             string cur = t.Pm.ActiveStateName;
             bool live = t.Pm.enabled && t.Pm.gameObject.activeInHierarchy;
-            bool stable = live && now - t.StateSince >= StableFor && !string.IsNullOrEmpty(cur) && !FsmSync.IsInputState(t.Pm.Fsm.ActiveState);
+            bool stable = live && now - t.StateSince >= StableFor && !string.IsNullOrEmpty(cur) && !FsmSync.IsInputState(t.Pm.Fsm.ActiveState) &&
+                          (t.LocalStates == null || !t.LocalStates.Contains(cur));
             if (stable && (full || cur != t.SentState)) { state = cur; if (!full) t.SentState = cur; }
             if (n == 0 && state.Length == 0) return false;
             if (!full) t.LastChange = now;
@@ -453,6 +553,9 @@ namespace MSCCoop.Sync
                 Tracked t = null;
                 if (accept) byPm.TryGetValue(pm.GetInstanceID(), out t);
                 if (accept && (t != null ? t.PerMachine : IsPerMachine(pm))) accept = false;
+                var localParts = accept ? PartsOf(pm) : null;
+                var localVars = localParts != null ? localParts.Vars : null;
+                var localStates = t != null ? t.LocalStates : localParts != null ? localParts.States : null;
                 var vars = accept ? pm.FsmVariables : null;
                 if (accept && relay) { fsms.WriteAddress(outBuf, pm.Fsm); outBuf.Str(state); outBuf.U16((ushort)n); }
 
@@ -466,7 +569,7 @@ namespace MSCCoop.Sync
                             float v = r.F32();
                             if (!accept) break;
                             var fv = vars.FindFsmFloat(name);
-                            if (fv != null) { fv.Value = v; ValuesApplied++; Remember(t, name, 0, v, 0, false); }
+                            if (fv != null && (localVars == null || !localVars.Contains(name))) { fv.Value = v; ValuesApplied++; Remember(t, name, 0, v, 0, false); }
                             if (relay) { outBuf.Str(name); outBuf.U8(0); outBuf.F32(v); }
                             break;
                         }
@@ -475,7 +578,7 @@ namespace MSCCoop.Sync
                             int v = (int)r.U32();
                             if (!accept) break;
                             var iv = vars.FindFsmInt(name);
-                            if (iv != null) { iv.Value = v; ValuesApplied++; Remember(t, name, 1, 0, v, false); }
+                            if (iv != null && (localVars == null || !localVars.Contains(name))) { iv.Value = v; ValuesApplied++; Remember(t, name, 1, 0, v, false); }
                             if (relay) { outBuf.Str(name); outBuf.U8(1); outBuf.U32((uint)v); }
                             break;
                         }
@@ -484,8 +587,17 @@ namespace MSCCoop.Sync
                             bool v = r.Bool();
                             if (!accept) break;
                             var bv = vars.FindFsmBool(name);
-                            if (bv != null) { bv.Value = v; ValuesApplied++; Remember(t, name, 2, 0, 0, v); }
+                            if (bv != null && (localVars == null || !localVars.Contains(name))) { bv.Value = v; ValuesApplied++; Remember(t, name, 2, 0, 0, v); }
                             if (relay) { outBuf.Str(name); outBuf.U8(2); outBuf.Bool(v); }
+                            break;
+                        }
+                        case 3:
+                        {
+                            string v = r.Str();
+                            if (!accept) break;
+                            var sv = vars.FindFsmString(name);
+                            if (sv != null && !IsMachinePath(sv.Value) && (localVars == null || !localVars.Contains(name))) { sv.Value = v; ValuesApplied++; RememberStr(t, name, v); }
+                            if (relay) { outBuf.Str(name); outBuf.U8(3); outBuf.Str(v); }
                             break;
                         }
                         default: throw new InvalidOperationException("bad fsm var type " + type);
@@ -494,6 +606,7 @@ namespace MSCCoop.Sync
                 if (accept && relay) outCount++;
 
                 if (accept && state.Length > 0 && !(t != null ? t.NoForce : BuildsJoints(pm)) && pm.ActiveStateName != state && pm.enabled && pm.gameObject.activeInHierarchy &&
+                    (localStates == null || !localStates.Contains(state)) &&
                     !FsmSync.IsInputState(pm.Fsm.ActiveState) && !FsmSync.IsInputState(pm.Fsm.GetState(state)))
                 {
                     bool forced;
@@ -508,6 +621,32 @@ namespace MSCCoop.Sync
                 }
             }
             if (relay) Flush(null, from);
+        }
+
+        static void RememberStr(Tracked t, string name, string v)
+        {
+            if (t == null) return;
+            for (int k = 0; k < t.S.Length; k++) if (t.S[k].Name == name) { t.LS[k] = v; return; }
+        }
+
+        /// <summary>Absolute paths / file URLs (texture folders, image addresses) are per machine.</summary>
+        public static bool IsMachinePath(string v)
+        {
+            return v != null && v.Length > 2 && (v.IndexOf(":\\", StringComparison.Ordinal) >= 0 || v.IndexOf(":/", StringComparison.Ordinal) >= 0 ||
+                   v.StartsWith("/") || v.IndexOf("Couldn't", StringComparison.Ordinal) >= 0);
+        }
+
+        static FsmString[] SharedStrings(FsmString[] all)
+        {
+            var l = new List<FsmString>();
+            foreach (var x in all)
+            {
+                string n = x.Name ?? "";
+                if (n.IndexOf("Folder", StringComparison.OrdinalIgnoreCase) >= 0 || n.IndexOf("Path", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    n.IndexOf("Address", StringComparison.OrdinalIgnoreCase) >= 0 || n.IndexOf("Url", StringComparison.OrdinalIgnoreCase) >= 0) continue;
+                l.Add(x);
+            }
+            return l.ToArray();
         }
 
         static void Remember(Tracked t, string name, int type, float f, int i, bool b)

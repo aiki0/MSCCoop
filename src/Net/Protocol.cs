@@ -3,7 +3,7 @@ namespace MSCCoop.Net
     static class Protocol
     {
         /// <summary>Bump whenever wire format changes. Peers with different values refuse each other.</summary>
-        public const ushort Version = 5;
+        public const ushort Version = 6;
         public const int MaxPlayers = 4;
         public const int ChReliable = 0;
         public const int ChUnreliable = 1;
@@ -68,5 +68,7 @@ namespace MSCCoop.Net
 
         // developer test harness
         Dev = 90,           // any   tab-separated test command
+        AuditReq = 92,      // h->c  token, label: take a world snapshot for the desync audit
+        AuditData = 93,     // c->h  token, total, offset, volatileCount, len, bytes (client snapshot)
     }
 }

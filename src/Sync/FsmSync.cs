@@ -273,7 +273,7 @@ namespace MSCCoop.Sync
             return roots.TryGetValue(name, out t) ? t : null;
         }
 
-        static Transform FindRootPath(string path)
+        public static Transform FindRootPath(string path)
         {
             int slash = path.IndexOf('/');
             string root = slash < 0 ? path : path.Substring(0, slash);
